@@ -17,11 +17,14 @@ use jt_booking::{
 };
 use jt_core::{issue_jwt, verify_password, AppError, AppResult, Role};
 use jt_ops::{
-    create_bus, create_route, create_seat_layout, create_stop, create_trip, list_buses,
-    onboard_tenant, update_tenant_config, BusDto, CreateBusRequest, CreateRouteRequest,
-    CreateSeatLayoutRequest, CreateStopRequest, CreateTripRequest, OnboardTenantRequest,
-    OnboardTenantResponse, RouteCreated, SeatLayoutCreated, StopDto, TenantConfigDto, TripCreated,
-    UpdateTenantConfigRequest,
+    create_bus, create_route, create_seat_layout, create_stop, create_trip, delete_route,
+    delete_stop, get_route, get_stop, list_buses, list_routes, list_seat_layouts, list_stops,
+    list_trips, onboard_tenant, update_route, update_stop, update_tenant_config,
+    update_trip_status, BusDto, CreateBusRequest, CreateRouteRequest, CreateSeatLayoutRequest,
+    CreateStopRequest, CreateTripRequest, OnboardTenantRequest, OnboardTenantResponse,
+    RouteCreated, RouteDto, RouteStopDto, SeatLayoutCreated, SeatLayoutSummaryDto, StopDto,
+    TenantConfigDto, TripCreated, TripDto, UpdateRouteRequest, UpdateStopRequest,
+    UpdateTenantConfigRequest, UpdateTripStatusRequest,
 };
 use jt_telemetry::{
     get_live_trip_snapshot, ingest_telemetry_ping, LiveTripSnapshot, TelemetryDeps,
@@ -65,6 +68,27 @@ pub struct SeatMapQuery {
     pub tenant_id: Option<Uuid>,
     pub from_stop_seq: i32,
     pub to_stop_seq: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StopListQuery {
+    pub city: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TripListQuery {
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublicStopsQuery {
+    pub tenant_id: Option<Uuid>,
+    pub city: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublicRoutesQuery {
+    pub tenant_id: Option<Uuid>,
 }
 
 fn resolve_public_tenant_id(headers: &HeaderMap, query_tenant: Option<Uuid>) -> AppResult<Uuid> {
@@ -203,6 +227,19 @@ async fn handle_create_seat_layout(
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/v1/ops/seat-layouts",
+    responses((status = 200, body = [SeatLayoutSummaryDto]))
+)]
+async fn handle_list_seat_layouts(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+) -> AppResult<Json<Vec<SeatLayoutSummaryDto>>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(list_seat_layouts(&state.db, ctx.tenant_id).await?))
+}
+
+#[utoipa::path(
     post,
     path = "/api/v1/ops/buses",
     request_body = CreateBusRequest,
@@ -248,6 +285,65 @@ async fn handle_create_stop(
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/v1/ops/stops",
+    responses((status = 200, body = [StopDto]))
+)]
+async fn handle_list_stops(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Query(query): Query<StopListQuery>,
+) -> AppResult<Json<Vec<StopDto>>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(list_stops(&state.db, ctx.tenant_id, query.city).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/ops/stops/{stop_id}",
+    responses((status = 200, body = StopDto))
+)]
+async fn handle_get_stop(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Path(stop_id): Path<Uuid>,
+) -> AppResult<Json<StopDto>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(get_stop(&state.db, ctx.tenant_id, stop_id).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/ops/stops/{stop_id}",
+    request_body = UpdateStopRequest,
+    responses((status = 200, body = StopDto))
+)]
+async fn handle_update_stop(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Path(stop_id): Path<Uuid>,
+    Json(req): Json<UpdateStopRequest>,
+) -> AppResult<Json<StopDto>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(update_stop(&state.db, ctx.tenant_id, stop_id, req).await?))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/ops/stops/{stop_id}",
+    responses((status = 204, description = "Stop deleted"))
+)]
+async fn handle_delete_stop(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Path(stop_id): Path<Uuid>,
+) -> AppResult<StatusCode> {
+    require_ops_staff(ctx.role)?;
+    delete_stop(&state.db, ctx.tenant_id, stop_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
     post,
     path = "/api/v1/ops/routes",
     request_body = CreateRouteRequest,
@@ -264,6 +360,64 @@ async fn handle_create_route(
 }
 
 #[utoipa::path(
+    get,
+    path = "/api/v1/ops/routes",
+    responses((status = 200, body = [RouteDto]))
+)]
+async fn handle_list_routes(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+) -> AppResult<Json<Vec<RouteDto>>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(list_routes(&state.db, ctx.tenant_id).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/ops/routes/{route_id}",
+    responses((status = 200, body = RouteDto))
+)]
+async fn handle_get_route(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Path(route_id): Path<Uuid>,
+) -> AppResult<Json<RouteDto>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(get_route(&state.db, ctx.tenant_id, route_id).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/ops/routes/{route_id}",
+    request_body = UpdateRouteRequest,
+    responses((status = 200, body = RouteDto))
+)]
+async fn handle_update_route(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Path(route_id): Path<Uuid>,
+    Json(req): Json<UpdateRouteRequest>,
+) -> AppResult<Json<RouteDto>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(update_route(&state.db, ctx.tenant_id, route_id, req).await?))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/ops/routes/{route_id}",
+    responses((status = 204, description = "Route deleted"))
+)]
+async fn handle_delete_route(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Path(route_id): Path<Uuid>,
+) -> AppResult<StatusCode> {
+    require_ops_staff(ctx.role)?;
+    delete_route(&state.db, ctx.tenant_id, route_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
     post,
     path = "/api/v1/ops/trips",
     request_body = CreateTripRequest,
@@ -277,6 +431,38 @@ async fn handle_create_trip(
     require_ops_staff(ctx.role)?;
     let res = create_trip(&state.db, ctx.tenant_id, req).await?;
     Ok((StatusCode::CREATED, Json(res)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/ops/trips",
+    responses((status = 200, body = [TripDto]))
+)]
+async fn handle_list_trips(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Query(query): Query<TripListQuery>,
+) -> AppResult<Json<Vec<TripDto>>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(list_trips(&state.db, ctx.tenant_id, query.status).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/ops/trips/{trip_id}/status",
+    request_body = UpdateTripStatusRequest,
+    responses((status = 200, body = TripDto))
+)]
+async fn handle_update_trip_status(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Path(trip_id): Path<Uuid>,
+    Json(req): Json<UpdateTripStatusRequest>,
+) -> AppResult<Json<TripDto>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(
+        update_trip_status(&state.db, ctx.tenant_id, trip_id, req).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -368,6 +554,34 @@ async fn handle_telemetry_ping(
     )
     .await?;
     Ok(Json(snap))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/public/stops",
+    responses((status = 200, body = [StopDto]))
+)]
+async fn handle_public_stops(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PublicStopsQuery>,
+) -> AppResult<Json<Vec<StopDto>>> {
+    let tenant_id = resolve_public_tenant_id(&headers, query.tenant_id)?;
+    Ok(Json(list_stops(&state.db, tenant_id, query.city).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/public/routes",
+    responses((status = 200, body = [RouteDto]))
+)]
+async fn handle_public_routes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PublicRoutesQuery>,
+) -> AppResult<Json<Vec<RouteDto>>> {
+    let tenant_id = resolve_public_tenant_id(&headers, query.tenant_id)?;
+    Ok(Json(list_routes(&state.db, tenant_id).await?))
 }
 
 #[utoipa::path(
@@ -476,16 +690,29 @@ async fn stream_trip_updates(mut socket: WebSocket, state: AppState, trip_id: Uu
         handle_login,
         handle_update_config,
         handle_create_seat_layout,
+        handle_list_seat_layouts,
         handle_create_bus,
         handle_list_buses,
         handle_create_stop,
+        handle_list_stops,
+        handle_get_stop,
+        handle_update_stop,
+        handle_delete_stop,
         handle_create_route,
+        handle_list_routes,
+        handle_get_route,
+        handle_update_route,
+        handle_delete_route,
         handle_create_trip,
+        handle_list_trips,
+        handle_update_trip_status,
         handle_validate_ticket,
         handle_offline_manifest,
         handle_sync_offline_scans,
         handle_live_trip_snapshot,
         handle_telemetry_ping,
+        handle_public_stops,
+        handle_public_routes,
         handle_public_search,
         handle_trip_seats,
         handle_lock_seats,
@@ -500,14 +727,21 @@ async fn stream_trip_updates(mut socket: WebSocket, state: AppState, trip_id: Uu
         TenantConfigDto,
         CreateSeatLayoutRequest,
         SeatLayoutCreated,
+        SeatLayoutSummaryDto,
         CreateBusRequest,
         BusDto,
         CreateStopRequest,
+        UpdateStopRequest,
         StopDto,
         CreateRouteRequest,
+        UpdateRouteRequest,
         RouteCreated,
+        RouteStopDto,
+        RouteDto,
         CreateTripRequest,
+        UpdateTripStatusRequest,
         TripCreated,
+        TripDto,
         ValidateTicketRequest,
         ValidateTicketResponse,
         OfflineManifestResponse,
@@ -527,11 +761,27 @@ struct ApiDoc;
 pub fn build_router(state: AppState) -> Router {
     let ops_routes = Router::new()
         .route("/config", put(handle_update_config))
-        .route("/seat-layouts", post(handle_create_seat_layout))
+        .route(
+            "/seat-layouts",
+            post(handle_create_seat_layout).get(handle_list_seat_layouts),
+        )
         .route("/buses", post(handle_create_bus).get(handle_list_buses))
-        .route("/stops", post(handle_create_stop))
-        .route("/routes", post(handle_create_route))
-        .route("/trips", post(handle_create_trip));
+        .route("/stops", post(handle_create_stop).get(handle_list_stops))
+        .route(
+            "/stops/{stop_id}",
+            get(handle_get_stop)
+                .put(handle_update_stop)
+                .delete(handle_delete_stop),
+        )
+        .route("/routes", post(handle_create_route).get(handle_list_routes))
+        .route(
+            "/routes/{route_id}",
+            get(handle_get_route)
+                .put(handle_update_route)
+                .delete(handle_delete_route),
+        )
+        .route("/trips", post(handle_create_trip).get(handle_list_trips))
+        .route("/trips/{trip_id}/status", put(handle_update_trip_status));
 
     let crew_routes = Router::new()
         .route("/tickets/validate", post(handle_validate_ticket))
@@ -541,6 +791,8 @@ pub fn build_router(state: AppState) -> Router {
 
     let public_routes = Router::new()
         .route("/tenants/onboard", post(handle_onboard_tenant))
+        .route("/stops", get(handle_public_stops))
+        .route("/routes", get(handle_public_routes))
         .route("/search", get(handle_public_search))
         .route("/trips/{trip_id}/seats", get(handle_trip_seats))
         .route("/trips/{trip_id}/live", get(handle_live_trip_snapshot));

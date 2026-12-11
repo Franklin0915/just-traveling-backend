@@ -46,17 +46,30 @@ impl IntoResponse for AppError {
             AppError::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT", m.clone()),
             AppError::Validation(m) => (StatusCode::BAD_REQUEST, "VALIDATION_ERROR", m.clone()),
             AppError::Database(err) => {
-                // Map unique violations cleanly to 409 Conflict
+                // Map unique and foreign-key violations cleanly to 409 Conflict
                 if let sqlx::Error::Database(db_err) = err {
-                    if db_err.code().as_deref() == Some("23505") {
-                        return (
-                            StatusCode::CONFLICT,
-                            Json(ErrorBody {
-                                code: "DUPLICATE_RESOURCE".to_string(),
-                                message: "Resource already exists".to_string(),
-                            }),
-                        )
-                            .into_response();
+                    match db_err.code().as_deref() {
+                        Some("23505") => {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(ErrorBody {
+                                    code: "DUPLICATE_RESOURCE".to_string(),
+                                    message: "Resource already exists".to_string(),
+                                }),
+                            )
+                                .into_response();
+                        }
+                        Some("23503") => {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(ErrorBody {
+                                    code: "RESOURCE_IN_USE".to_string(),
+                                    message: "Resource is referenced by another record".to_string(),
+                                }),
+                            )
+                                .into_response();
+                        }
+                        _ => {}
                     }
                 }
                 (
