@@ -1,0 +1,11 @@
+[package]
+name = "jt-db"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jt-core = { path = "../jt-core" }
+sqlx = { workspace = true }
+redis = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }

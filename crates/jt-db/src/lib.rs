@@ -1,0 +1,37 @@
+use jt_core::{AppError, AppResult};
+use redis::aio::ConnectionManager;
+use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};
+use std::time::Duration;
+use uuid::Uuid;
+
+pub async fn connect_postgres(database_url: &str, max_connections: u32) -> AppResult<PgPool> {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(database_url)
+        .await
+        .map_err(AppError::Database)
+}
+
+pub async fn connect_redis(redis_url: &str) -> AppResult<ConnectionManager> {
+    let client = redis::Client::open(redis_url)
+        .map_err(|e| AppError::Internal(format!("Invalid Redis URL: {e}")))?;
+    ConnectionManager::new(client)
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis connection failed: {e}")))
+}
+
+/// Begins a transaction and sets PostgreSQL's transaction-local `app.current_tenant`
+/// so Row-Level Security (RLS) policies isolate all queries to `tenant_id` without
+/// leaking session state across pooled connections.
+pub async fn begin_tenant_tx(
+    pool: &PgPool,
+    tenant_id: Uuid,
+) -> AppResult<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.current_tenant', $1, true)")
+        .bind(tenant_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}

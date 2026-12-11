@@ -1,0 +1,27 @@
+[package]
+name = "jt-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jt-core = { path = "../jt-core" }
+jt-db = { path = "../jt-db" }
+jt-ops = { path = "../jt-ops" }
+jt-booking = { path = "../jt-booking" }
+jt-telemetry = { path = "../jt-telemetry" }
+axum = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+redis = { workspace = true }
+reqwest = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+dotenvy = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+utoipa = { workspace = true }
+utoipa-scalar = { workspace = true }
