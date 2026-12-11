@@ -795,19 +795,32 @@ pub async fn sync_offline_scans(
     results
 }
 
-/// Background cleanup task releasing expired seat holds across all tenants.
+/// Background cleanup task releasing expired seat holds across all active tenants
+/// while respecting PostgreSQL Row-Level Security per tenant.
 pub async fn release_expired_locks(pool: &PgPool) -> AppResult<u64> {
-    let res = sqlx::query(
-        r#"
-        UPDATE seat_availability
-        SET status = 'AVAILABLE',
-            hold_id = NULL,
-            expires_at = NULL
-        WHERE status = 'LOCKED'
-          AND expires_at <= NOW()
-        "#,
-    )
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected())
+    let tenant_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM tenants WHERE status = 'ACTIVE'")
+            .fetch_all(pool)
+            .await?;
+
+    let mut total_released = 0u64;
+    for tenant_id in tenant_ids {
+        let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+        let res = sqlx::query(
+            r#"
+            UPDATE seat_availability
+            SET status = 'AVAILABLE',
+                hold_id = NULL,
+                expires_at = NULL
+            WHERE status = 'LOCKED'
+              AND expires_at <= NOW()
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        total_released += res.rows_affected();
+    }
+
+    Ok(total_released)
 }

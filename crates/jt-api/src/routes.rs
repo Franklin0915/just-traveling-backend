@@ -112,22 +112,39 @@ async fn handle_login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<Json<LoginResponse>> {
-    let row: Option<(Uuid, Uuid, String, String)> = sqlx::query_as(
+    let mut tx = state.db.begin().await?;
+
+    let tenant_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM tenants WHERE LOWER(slug) = LOWER($1) AND status = 'ACTIVE'",
+    )
+    .bind(req.tenant_slug.trim())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
+
+    // Set tenant context inside transaction so RLS on tenant_memberships permits lookup
+    sqlx::query("SELECT set_config('app.current_tenant', $1, true)")
+        .bind(tenant_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+    let row: Option<(Uuid, String, String)> = sqlx::query_as(
         r#"
-        SELECT u.id, t.id, u.password_hash, tm.role
+        SELECT u.id, u.password_hash, tm.role
         FROM users u
         JOIN tenant_memberships tm ON tm.user_id = u.id AND tm.is_active = TRUE
-        JOIN tenants t ON t.id = tm.tenant_id
         WHERE LOWER(u.email) = LOWER($1)
-          AND LOWER(t.slug) = LOWER($2)
+          AND tm.tenant_id = $2
         "#,
     )
     .bind(req.email.trim())
-    .bind(req.tenant_slug.trim())
-    .fetch_optional(&state.db)
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    let (user_id, tenant_id, password_hash, role_str) =
+    tx.commit().await?;
+
+    let (user_id, password_hash, role_str) =
         row.ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
 
     if !verify_password(&req.password, &password_hash)? {
