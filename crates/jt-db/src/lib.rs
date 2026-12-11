@@ -35,3 +35,13 @@ pub async fn begin_tenant_tx(
         .await?;
     Ok(tx)
 }
+
+/// Runs embedded SQL migrations from `migrations/` using a migration-privileged pool.
+pub async fn run_migrations(migrate_database_url: &str) -> AppResult<()> {
+    let pool = connect_postgres(migrate_database_url, 2).await?;
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Migration failed: {e}")))?;
+    Ok(())
+}

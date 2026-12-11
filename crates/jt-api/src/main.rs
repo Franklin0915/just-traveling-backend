@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use jt_booking::release_expired_locks;
-use jt_db::{connect_postgres, connect_redis};
+use jt_db::{connect_postgres, connect_redis, run_migrations};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -28,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = AppConfig::from_env();
+    if let Some(migrate_url) = &cfg.database_migrate_url {
+        tracing::info!("Running SQLx migrations...");
+        run_migrations(migrate_url).await?;
+    }
     tracing::info!("Connecting to PostgreSQL and Redis...");
 
     let db = connect_postgres(&cfg.database_url, 20).await?;

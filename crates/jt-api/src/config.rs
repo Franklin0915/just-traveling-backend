@@ -5,6 +5,7 @@ pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub database_url: String,
+    pub database_migrate_url: Option<String>,
     pub redis_url: String,
     pub jwt_secret: String,
     pub jwt_issuer: String,
@@ -23,6 +24,7 @@ impl AppConfig {
                 "postgres://app_runtime:app_runtime_dev_pw@localhost:5432/just_traveling"
                     .to_string()
             }),
+            database_migrate_url: env::var("DATABASE_MIGRATE_URL").ok().filter(|s| !s.trim().is_empty()),
             redis_url: env::var("REDIS_URL")
                 .unwrap_or_else(|_| "redis://localhost:6379".to_string()),
             jwt_secret: env::var("JWT_SECRET")
