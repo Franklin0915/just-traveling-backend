@@ -16,51 +16,49 @@ use jt_booking::{
     PosBookingResponse, SearchTripsParams, SeatMapItem, TripSearchItem, ValidateTicketRequest,
     ValidateTicketResponse,
 };
-use jt_core::{issue_jwt, verify_password, AppError, AppResult, Role};
+use jt_core::{AppError, AppResult, Role};
 use jt_ops::{
-    assign_trip_crew, block_trip_seats, create_bus, create_route, create_schedule,
-    create_seat_layout, create_staff_member, create_stop, create_trip, delete_bus, delete_route,
-    delete_schedule, delete_seat_layout, delete_stop, generate_trips_from_schedule, get_bus,
+    admin_delete_tenant, admin_delete_user, admin_get_tenant_detail, admin_list_tenants,
+    admin_list_users, admin_update_tenant_status, admin_update_tenant_verification,
+    admin_update_user, assign_trip_crew, block_trip_seats, change_password,
+    confirm_email_verification, confirm_phone_verification, create_bus, create_route,
+    create_schedule, create_seat_layout, create_staff_member, create_stop, create_trip,
+    delete_bus, delete_my_account, delete_route, delete_schedule, delete_seat_layout, delete_stop,
+    forgot_password, generate_trips_from_schedule, get_bus, get_my_profile, get_platform_overview,
     get_route, get_seat_layout, get_stop, get_tenant_config, list_buses, list_routes,
-    list_schedules, list_seat_layouts, list_staff_members, list_stops, list_trips, onboard_tenant,
-    unblock_trip_seats, update_bus, update_route, update_staff_member, update_stop,
-    update_tenant_config, update_trip_status, AssignTripCrewRequest, BusDto, CreateBusRequest,
-    CreateRouteRequest, CreateScheduleRequest, CreateSeatLayoutRequest, CreateStaffRequest,
-    CreateStopRequest, CreateTripRequest, GenerateTripsRequest, GenerateTripsResponse,
-    OnboardTenantRequest, OnboardTenantResponse, RouteCreated, RouteDto, RouteStopDto,
-    ScheduleDto, SeatBlockRequest, SeatBlockResponse, SeatDto, SeatLayoutCreated,
-    SeatLayoutDetailDto, SeatLayoutSummaryDto, StaffMemberDto, StopDto, TenantConfigDto,
-    TripCreated, TripDto, UpdateBusRequest, UpdateRouteRequest, UpdateStaffRequest,
-    UpdateStopRequest, UpdateTenantConfigRequest, UpdateTripStatusRequest,
+    list_schedules, list_seat_layouts, list_staff_members, list_stops, list_trips, login_account,
+    logout_session, onboard_tenant, refresh_session, register_account, request_email_verification,
+    request_phone_verification, reset_password, unblock_trip_seats, update_bus, update_my_profile,
+    update_route, update_staff_member, update_stop, update_tenant_config, update_trip_status,
+    AdminTenantDetailDto, AdminTenantDto, AdminTenantListQuery, AdminTenantMemberDto,
+    AdminUpdateUserRequest, AdminUserDto, AdminUserListQuery, AssignTripCrewRequest, BusDto,
+    ChangePasswordRequest, ConfirmOtpRequest, CreateBusRequest, CreateRouteRequest,
+    CreateScheduleRequest, CreateSeatLayoutRequest, CreateStaffRequest, CreateStopRequest,
+    CreateTripRequest, DeleteAccountRequest, DeleteAccountResponse, DeleteTenantRequest,
+    DeleteTenantResponse, ForgotPasswordRequest, GenerateTripsRequest, GenerateTripsResponse,
+    LoginRequest, LoginResponse, LogoutRequest, LogoutResponse, MembershipSummaryDto,
+    OnboardTenantRequest, OnboardTenantResponse, PlatformOverviewDto, RefreshTokenRequest,
+    RegisterRequest, RegisterResponse, RequestPhoneVerifyRequest, ResetPasswordRequest,
+    RouteCreated, RouteDto, RouteStopDto, ScheduleDto, SeatBlockRequest, SeatBlockResponse,
+    SeatDto, SeatLayoutCreated, SeatLayoutDetailDto, SeatLayoutSummaryDto, StaffMemberDto,
+    StatusFlagResponse, StopDto, TenantConfigDto, TripCreated, TripDto, UpdateBusRequest,
+    UpdateProfileRequest, UpdateRouteRequest, UpdateStaffRequest, UpdateStopRequest,
+    UpdateTenantConfigRequest, UpdateTenantStatusRequest, UpdateTenantVerificationRequest,
+    UpdateTripStatusRequest, UserProfileResponse, VerificationDispatchResponse,
 };
 use jt_telemetry::{
     get_fleet_live_snapshot, get_live_trip_snapshot, ingest_telemetry_ping, FleetBusLiveItem,
     LiveTripSnapshot, TelemetryDeps, TelemetryPingRequest,
 };
-use serde::{Deserialize, Serialize};
-use utoipa::{OpenApi, ToSchema};
+use serde::Deserialize;
+use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 use uuid::Uuid;
 
 use crate::{
-    auth_extractor::{require_crew, require_ops_staff, AuthUser},
+    auth_extractor::{require_crew, require_ops_staff, AccountUser, AuthUser, PlatformAdminUser},
     state::AppState,
 };
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct LoginRequest {
-    pub tenant_slug: String,
-    pub email: String,
-    pub password: String,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct LoginResponse {
-    pub access_token: String,
-    pub tenant_id: Uuid,
-    pub user_id: Uuid,
-    pub role: Role,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct PublicSearchQuery {
@@ -140,6 +138,20 @@ async fn handle_onboard_tenant(
 
 #[utoipa::path(
     post,
+    path = "/api/v1/auth/register",
+    request_body = RegisterRequest,
+    responses((status = 201, body = RegisterResponse))
+)]
+async fn handle_register(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterRequest>,
+) -> AppResult<(StatusCode, Json<RegisterResponse>)> {
+    let res = register_account(&state.db, &state.auth_config(), req).await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+#[utoipa::path(
+    post,
     path = "/api/v1/auth/login",
     request_body = LoginRequest,
     responses((status = 200, body = LoginResponse))
@@ -148,63 +160,316 @@ async fn handle_login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<Json<LoginResponse>> {
-    let mut tx = state.db.begin().await?;
+    Ok(Json(
+        login_account(&state.db, &state.auth_config(), req).await?,
+    ))
+}
 
-    let tenant_id: Uuid = sqlx::query_scalar(
-        "SELECT id FROM tenants WHERE LOWER(slug) = LOWER($1) AND status = 'ACTIVE'",
-    )
-    .bind(req.tenant_slug.trim())
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/refresh",
+    request_body = RefreshTokenRequest,
+    responses((status = 200, body = LoginResponse))
+)]
+async fn handle_refresh_token(
+    State(state): State<AppState>,
+    Json(req): Json<RefreshTokenRequest>,
+) -> AppResult<Json<LoginResponse>> {
+    Ok(Json(
+        refresh_session(&state.db, &state.auth_config(), req).await?,
+    ))
+}
 
-    // Set tenant context inside transaction so RLS on tenant_memberships permits lookup
-    sqlx::query("SELECT set_config('app.current_tenant', $1, true)")
-        .bind(tenant_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/logout",
+    request_body = LogoutRequest,
+    responses((status = 200, body = LogoutResponse))
+)]
+async fn handle_logout(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+    Json(req): Json<LogoutRequest>,
+) -> AppResult<Json<LogoutResponse>> {
+    Ok(Json(logout_session(&state.db, ctx.user_id, req).await?))
+}
 
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(
-        r#"
-        SELECT u.id, u.password_hash, tm.role
-        FROM users u
-        JOIN tenant_memberships tm ON tm.user_id = u.id AND tm.is_active = TRUE
-        WHERE LOWER(u.email) = LOWER($1)
-          AND tm.tenant_id = $2
-        "#,
-    )
-    .bind(req.email.trim())
-    .bind(tenant_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/me",
+    responses((status = 200, body = UserProfileResponse))
+)]
+async fn handle_get_me(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+) -> AppResult<Json<UserProfileResponse>> {
+    Ok(Json(get_my_profile(&state.db, ctx.user_id).await?))
+}
 
-    tx.commit().await?;
+#[utoipa::path(
+    put,
+    path = "/api/v1/auth/me",
+    request_body = UpdateProfileRequest,
+    responses((status = 200, body = UserProfileResponse))
+)]
+async fn handle_update_me(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+    Json(req): Json<UpdateProfileRequest>,
+) -> AppResult<Json<UserProfileResponse>> {
+    Ok(Json(update_my_profile(&state.db, ctx.user_id, req).await?))
+}
 
-    let (user_id, password_hash, role_str) =
-        row.ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
+#[utoipa::path(
+    delete,
+    path = "/api/v1/auth/me",
+    request_body = DeleteAccountRequest,
+    responses((status = 200, body = DeleteAccountResponse))
+)]
+async fn handle_delete_me(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+    Json(req): Json<DeleteAccountRequest>,
+) -> AppResult<Json<DeleteAccountResponse>> {
+    Ok(Json(delete_my_account(&state.db, ctx.user_id, req).await?))
+}
 
-    if !verify_password(&req.password, &password_hash)? {
-        return Err(AppError::Unauthorized("Invalid credentials".to_string()));
-    }
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/verify/email/request",
+    responses((status = 200, body = VerificationDispatchResponse))
+)]
+async fn handle_request_email_verify(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+) -> AppResult<Json<VerificationDispatchResponse>> {
+    Ok(Json(
+        request_email_verification(&state.db, &state.auth_config(), ctx.user_id).await?,
+    ))
+}
 
-    let role: Role = serde_json::from_value(serde_json::Value::String(role_str))
-        .map_err(|_| AppError::Internal("Unknown membership role".to_string()))?;
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/verify/email/confirm",
+    request_body = ConfirmOtpRequest,
+    responses((status = 200, body = UserProfileResponse))
+)]
+async fn handle_confirm_email_verify(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+    Json(req): Json<ConfirmOtpRequest>,
+) -> AppResult<Json<UserProfileResponse>> {
+    Ok(Json(
+        confirm_email_verification(&state.db, ctx.user_id, req).await?,
+    ))
+}
 
-    let token = issue_jwt(
-        user_id,
-        tenant_id,
-        role,
-        &state.jwt_secret,
-        &state.jwt_issuer,
-        24,
-    )?;
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/verify/phone/request",
+    request_body = RequestPhoneVerifyRequest,
+    responses((status = 200, body = VerificationDispatchResponse))
+)]
+async fn handle_request_phone_verify(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+    Json(req): Json<RequestPhoneVerifyRequest>,
+) -> AppResult<Json<VerificationDispatchResponse>> {
+    Ok(Json(
+        request_phone_verification(&state.db, &state.auth_config(), ctx.user_id, req).await?,
+    ))
+}
 
-    Ok(Json(LoginResponse {
-        access_token: token,
-        tenant_id,
-        user_id,
-        role,
-    }))
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/verify/phone/confirm",
+    request_body = ConfirmOtpRequest,
+    responses((status = 200, body = UserProfileResponse))
+)]
+async fn handle_confirm_phone_verify(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+    Json(req): Json<ConfirmOtpRequest>,
+) -> AppResult<Json<UserProfileResponse>> {
+    Ok(Json(
+        confirm_phone_verification(&state.db, ctx.user_id, req).await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/password/forgot",
+    request_body = ForgotPasswordRequest,
+    responses((status = 200, body = VerificationDispatchResponse))
+)]
+async fn handle_forgot_password(
+    State(state): State<AppState>,
+    Json(req): Json<ForgotPasswordRequest>,
+) -> AppResult<Json<VerificationDispatchResponse>> {
+    Ok(Json(
+        forgot_password(&state.db, &state.auth_config(), req).await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/password/reset",
+    request_body = ResetPasswordRequest,
+    responses((status = 200, body = StatusFlagResponse))
+)]
+async fn handle_reset_password(
+    State(state): State<AppState>,
+    Json(req): Json<ResetPasswordRequest>,
+) -> AppResult<Json<StatusFlagResponse>> {
+    Ok(Json(reset_password(&state.db, req).await?))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/password/change",
+    request_body = ChangePasswordRequest,
+    responses((status = 200, body = StatusFlagResponse))
+)]
+async fn handle_change_password(
+    State(state): State<AppState>,
+    AccountUser(ctx): AccountUser,
+    Json(req): Json<ChangePasswordRequest>,
+) -> AppResult<Json<StatusFlagResponse>> {
+    Ok(Json(change_password(&state.db, ctx.user_id, req).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/overview",
+    responses((status = 200, body = PlatformOverviewDto))
+)]
+async fn handle_admin_overview(
+    State(state): State<AppState>,
+    PlatformAdminUser(_ctx): PlatformAdminUser,
+) -> AppResult<Json<PlatformOverviewDto>> {
+    Ok(Json(get_platform_overview(&state.db).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/tenants",
+    responses((status = 200, body = [AdminTenantDto]))
+)]
+async fn handle_admin_list_tenants(
+    State(state): State<AppState>,
+    PlatformAdminUser(_ctx): PlatformAdminUser,
+    Query(query): Query<AdminTenantListQuery>,
+) -> AppResult<Json<Vec<AdminTenantDto>>> {
+    Ok(Json(admin_list_tenants(&state.db, query).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/tenants/{tenant_id}",
+    responses((status = 200, body = AdminTenantDetailDto))
+)]
+async fn handle_admin_get_tenant(
+    State(state): State<AppState>,
+    PlatformAdminUser(_ctx): PlatformAdminUser,
+    Path(tenant_id): Path<Uuid>,
+) -> AppResult<Json<AdminTenantDetailDto>> {
+    Ok(Json(admin_get_tenant_detail(&state.db, tenant_id).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/admin/tenants/{tenant_id}/verification",
+    request_body = UpdateTenantVerificationRequest,
+    responses((status = 200, body = AdminTenantDto))
+)]
+async fn handle_admin_verify_tenant(
+    State(state): State<AppState>,
+    PlatformAdminUser(ctx): PlatformAdminUser,
+    Path(tenant_id): Path<Uuid>,
+    Json(req): Json<UpdateTenantVerificationRequest>,
+) -> AppResult<Json<AdminTenantDto>> {
+    Ok(Json(
+        admin_update_tenant_verification(&state.db, ctx.user_id, tenant_id, req).await?,
+    ))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/admin/tenants/{tenant_id}/status",
+    request_body = UpdateTenantStatusRequest,
+    responses((status = 200, body = AdminTenantDto))
+)]
+async fn handle_admin_tenant_status(
+    State(state): State<AppState>,
+    PlatformAdminUser(_ctx): PlatformAdminUser,
+    Path(tenant_id): Path<Uuid>,
+    Json(req): Json<UpdateTenantStatusRequest>,
+) -> AppResult<Json<AdminTenantDto>> {
+    Ok(Json(
+        admin_update_tenant_status(&state.db, tenant_id, req).await?,
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/admin/tenants/{tenant_id}",
+    request_body = DeleteTenantRequest,
+    responses((status = 200, body = DeleteTenantResponse))
+)]
+async fn handle_admin_delete_tenant(
+    State(state): State<AppState>,
+    PlatformAdminUser(_ctx): PlatformAdminUser,
+    Path(tenant_id): Path<Uuid>,
+    Json(req): Json<DeleteTenantRequest>,
+) -> AppResult<Json<DeleteTenantResponse>> {
+    Ok(Json(
+        admin_delete_tenant(&state.db, tenant_id, req).await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/admin/users",
+    responses((status = 200, body = [AdminUserDto]))
+)]
+async fn handle_admin_list_users(
+    State(state): State<AppState>,
+    PlatformAdminUser(_ctx): PlatformAdminUser,
+    Query(query): Query<AdminUserListQuery>,
+) -> AppResult<Json<Vec<AdminUserDto>>> {
+    Ok(Json(admin_list_users(&state.db, query).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/admin/users/{user_id}",
+    request_body = AdminUpdateUserRequest,
+    responses((status = 200, body = AdminUserDto))
+)]
+async fn handle_admin_update_user(
+    State(state): State<AppState>,
+    PlatformAdminUser(ctx): PlatformAdminUser,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<AdminUpdateUserRequest>,
+) -> AppResult<Json<AdminUserDto>> {
+    Ok(Json(
+        admin_update_user(&state.db, ctx.user_id, user_id, req).await?,
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/admin/users/{user_id}",
+    responses((status = 200, body = DeleteAccountResponse))
+)]
+async fn handle_admin_delete_user(
+    State(state): State<AppState>,
+    PlatformAdminUser(ctx): PlatformAdminUser,
+    Path(user_id): Path<Uuid>,
+) -> AppResult<Json<DeleteAccountResponse>> {
+    Ok(Json(
+        admin_delete_user(&state.db, ctx.user_id, user_id).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -951,10 +1216,12 @@ async fn handle_trip_seats(
 )]
 async fn handle_lock_seats(
     State(state): State<AppState>,
-    AuthUser(ctx): AuthUser,
+    headers: HeaderMap,
+    AccountUser(ctx): AccountUser,
     Json(req): Json<LockSeatsRequest>,
 ) -> AppResult<(StatusCode, Json<LockSeatsResponse>)> {
-    let res = lock_seats(&state.db, ctx.tenant_id, Some(ctx.user_id), req).await?;
+    let tenant_id = resolve_public_tenant_id(&headers, ctx.tenant_id)?;
+    let res = lock_seats(&state.db, tenant_id, Some(ctx.user_id), req).await?;
     Ok((StatusCode::CREATED, Json(res)))
 }
 
@@ -965,11 +1232,13 @@ async fn handle_lock_seats(
 )]
 async fn handle_confirm_booking(
     State(state): State<AppState>,
-    AuthUser(ctx): AuthUser,
+    headers: HeaderMap,
+    AccountUser(ctx): AccountUser,
     Path(booking_id): Path<Uuid>,
 ) -> AppResult<Json<ConfirmBookingResponse>> {
+    let tenant_id = resolve_public_tenant_id(&headers, ctx.tenant_id)?;
     Ok(Json(
-        confirm_booking(&state.db, ctx.tenant_id, booking_id).await?,
+        confirm_booking(&state.db, tenant_id, booking_id).await?,
     ))
 }
 
@@ -1034,7 +1303,29 @@ async fn stream_filtered_updates(
     paths(
         health_check,
         handle_onboard_tenant,
+        handle_register,
         handle_login,
+        handle_refresh_token,
+        handle_logout,
+        handle_get_me,
+        handle_update_me,
+        handle_delete_me,
+        handle_request_email_verify,
+        handle_confirm_email_verify,
+        handle_request_phone_verify,
+        handle_confirm_phone_verify,
+        handle_forgot_password,
+        handle_reset_password,
+        handle_change_password,
+        handle_admin_overview,
+        handle_admin_list_tenants,
+        handle_admin_get_tenant,
+        handle_admin_verify_tenant,
+        handle_admin_tenant_status,
+        handle_admin_delete_tenant,
+        handle_admin_list_users,
+        handle_admin_update_user,
+        handle_admin_delete_user,
         handle_get_config,
         handle_update_config,
         handle_create_seat_layout,
@@ -1085,8 +1376,35 @@ async fn stream_filtered_updates(
         handle_confirm_booking
     ),
     components(schemas(
+        RegisterRequest,
+        RegisterResponse,
         LoginRequest,
         LoginResponse,
+        RefreshTokenRequest,
+        LogoutRequest,
+        LogoutResponse,
+        UserProfileResponse,
+        MembershipSummaryDto,
+        UpdateProfileRequest,
+        DeleteAccountRequest,
+        DeleteAccountResponse,
+        VerificationDispatchResponse,
+        ConfirmOtpRequest,
+        RequestPhoneVerifyRequest,
+        ForgotPasswordRequest,
+        ResetPasswordRequest,
+        ChangePasswordRequest,
+        StatusFlagResponse,
+        PlatformOverviewDto,
+        AdminTenantDto,
+        AdminTenantMemberDto,
+        AdminTenantDetailDto,
+        UpdateTenantVerificationRequest,
+        UpdateTenantStatusRequest,
+        DeleteTenantRequest,
+        DeleteTenantResponse,
+        AdminUserDto,
+        AdminUpdateUserRequest,
         OnboardTenantRequest,
         OnboardTenantResponse,
         UpdateTenantConfigRequest,
@@ -1141,6 +1459,45 @@ async fn stream_filtered_updates(
 struct ApiDoc;
 
 pub fn build_router(state: AppState) -> Router {
+    let auth_routes = Router::new()
+        .route("/register", post(handle_register))
+        .route("/login", post(handle_login))
+        .route("/refresh", post(handle_refresh_token))
+        .route("/logout", post(handle_logout))
+        .route(
+            "/me",
+            get(handle_get_me)
+                .put(handle_update_me)
+                .delete(handle_delete_me),
+        )
+        .route("/verify/email/request", post(handle_request_email_verify))
+        .route("/verify/email/confirm", post(handle_confirm_email_verify))
+        .route("/verify/phone/request", post(handle_request_phone_verify))
+        .route("/verify/phone/confirm", post(handle_confirm_phone_verify))
+        .route("/password/forgot", post(handle_forgot_password))
+        .route("/password/reset", post(handle_reset_password))
+        .route("/password/change", post(handle_change_password));
+
+    let admin_routes = Router::new()
+        .route("/overview", get(handle_admin_overview))
+        .route("/tenants", get(handle_admin_list_tenants))
+        .route(
+            "/tenants/{tenant_id}",
+            get(handle_admin_get_tenant).delete(handle_admin_delete_tenant),
+        )
+        .route(
+            "/tenants/{tenant_id}/verification",
+            put(handle_admin_verify_tenant),
+        )
+        .route(
+            "/tenants/{tenant_id}/status",
+            put(handle_admin_tenant_status),
+        )
+        .route("/users", get(handle_admin_list_users))
+        .route(
+            "/users/{user_id}",
+            put(handle_admin_update_user).delete(handle_admin_delete_user),
+        );
     let ops_routes = Router::new()
         .route("/config", get(handle_get_config).put(handle_update_config))
         .route(
@@ -1215,7 +1572,8 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health_check))
-        .route("/api/v1/auth/login", post(handle_login))
+        .nest("/api/v1/auth", auth_routes)
+        .nest("/api/v1/admin", admin_routes)
         .nest("/api/v1/ops", ops_routes)
         .nest("/api/v1/crew", crew_routes)
         .nest("/api/v1/public", public_routes)

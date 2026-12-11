@@ -1,3 +1,26 @@
+pub mod admin_service;
+pub mod auth_service;
+
+pub use admin_service::{
+    admin_delete_tenant, admin_delete_user, admin_get_tenant_detail, admin_list_tenants,
+    admin_list_users, admin_update_tenant_status, admin_update_tenant_verification,
+    admin_update_user, get_platform_overview, AdminTenantDetailDto, AdminTenantDto,
+    AdminTenantListQuery, AdminTenantMemberDto, AdminUpdateUserRequest, AdminUserDto,
+    AdminUserListQuery, DeleteTenantRequest, DeleteTenantResponse, PlatformOverviewDto,
+    UpdateTenantStatusRequest, UpdateTenantVerificationRequest,
+};
+pub use auth_service::{
+    change_password, confirm_email_verification, confirm_phone_verification, delete_my_account,
+    ensure_super_admin, forgot_password, get_my_profile, login_account, logout_session,
+    refresh_session, register_account, request_email_verification, request_phone_verification,
+    reset_password, update_my_profile, AuthRuntimeConfig, ChangePasswordRequest,
+    ConfirmOtpRequest, DeleteAccountRequest, DeleteAccountResponse, ForgotPasswordRequest,
+    LoginRequest, LoginResponse, LogoutRequest, LogoutResponse, MembershipSummaryDto,
+    RefreshTokenRequest, RegisterRequest, RegisterResponse, RequestPhoneVerifyRequest,
+    ResetPasswordRequest, StatusFlagResponse, UpdateProfileRequest, UserProfileResponse,
+    VerificationDispatchResponse,
+};
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
@@ -1687,7 +1710,7 @@ pub async fn assign_trip_crew(
     Ok(trip)
 }
 
-fn parse_role(role_str: &str) -> AppResult<Role> {
+pub(crate) fn parse_role(role_str: &str) -> AppResult<Role> {
     serde_json::from_value(serde_json::Value::String(role_str.to_string()))
         .map_err(|_| AppError::Internal("Unknown membership role".to_string()))
 }
@@ -1697,9 +1720,9 @@ pub async fn create_staff_member(
     tenant_id: Uuid,
     req: CreateStaffRequest,
 ) -> AppResult<StaffMemberDto> {
-    if req.role == Role::Passenger {
+    if matches!(req.role, Role::Passenger | Role::PlatformAdmin) {
         return Err(AppError::Validation(
-            "Staff role cannot be PASSENGER".to_string(),
+            "Staff role cannot be PASSENGER or PLATFORM_ADMIN".to_string(),
         ));
     }
     let email = req.email.trim().to_lowercase();
@@ -1778,6 +1801,7 @@ pub async fn list_staff_members(
         FROM tenant_memberships tm
         JOIN users u ON u.id = tm.user_id
         WHERE tm.role <> 'PASSENGER'
+          AND u.deleted_at IS NULL
           AND ($1::text IS NULL OR tm.role = $1)
         ORDER BY tm.created_at DESC
         "#,
@@ -1809,16 +1833,21 @@ pub async fn update_staff_member(
     user_id: Uuid,
     req: UpdateStaffRequest,
 ) -> AppResult<StaffMemberDto> {
-    if req.role == Some(Role::Passenger) {
+    if matches!(req.role, Some(Role::Passenger | Role::PlatformAdmin)) {
         return Err(AppError::Validation(
-            "Staff role cannot be changed to PASSENGER".to_string(),
+            "Staff role cannot be changed to PASSENGER or PLATFORM_ADMIN".to_string(),
         ));
     }
 
     let mut tx = begin_tenant_tx(pool, tenant_id).await?;
 
     let existing: (String, bool) = sqlx::query_as(
-        "SELECT role, is_active FROM tenant_memberships WHERE user_id = $1",
+        r#"
+        SELECT tm.role, tm.is_active
+        FROM tenant_memberships tm
+        JOIN users u ON u.id = tm.user_id
+        WHERE tm.user_id = $1 AND u.deleted_at IS NULL
+        "#,
     )
     .bind(user_id)
     .fetch_optional(&mut *tx)

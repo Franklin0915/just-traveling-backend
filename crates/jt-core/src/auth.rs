@@ -6,7 +6,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{Duration, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -15,6 +17,7 @@ use crate::error::{AppError, AppResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Role {
+    PlatformAdmin,
     TenantOwner,
     OpsManager,
     Dispatcher,
@@ -28,6 +31,7 @@ pub enum Role {
 impl Role {
     pub fn as_db_str(self) -> &'static str {
         match self {
+            Role::PlatformAdmin => "PLATFORM_ADMIN",
             Role::TenantOwner => "TENANT_OWNER",
             Role::OpsManager => "OPS_MANAGER",
             Role::Dispatcher => "DISPATCHER",
@@ -37,6 +41,10 @@ impl Role {
             Role::Conductor => "CONDUCTOR",
             Role::Passenger => "PASSENGER",
         }
+    }
+
+    pub fn is_platform_admin(self) -> bool {
+        matches!(self, Role::PlatformAdmin)
     }
 
     pub fn is_ops_staff(self) -> bool {
@@ -58,8 +66,10 @@ impl Role {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtClaims {
     pub sub: Uuid,
-    pub tenant_id: Uuid,
+    pub tenant_id: Option<Uuid>,
     pub role: Role,
+    #[serde(default)]
+    pub is_platform_admin: bool,
     pub iss: String,
     pub iat: i64,
     pub exp: i64,
@@ -72,10 +82,38 @@ pub struct TenantContext {
     pub role: Role,
 }
 
+#[derive(Debug, Clone)]
+pub struct AccountContext {
+    pub user_id: Uuid,
+    pub tenant_id: Option<Uuid>,
+    pub role: Role,
+    pub is_platform_admin: bool,
+}
+
 pub fn issue_jwt(
     user_id: Uuid,
     tenant_id: Uuid,
     role: Role,
+    secret: &str,
+    issuer: &str,
+    ttl_hours: i64,
+) -> AppResult<String> {
+    issue_account_jwt(
+        user_id,
+        Some(tenant_id),
+        role,
+        false,
+        secret,
+        issuer,
+        ttl_hours,
+    )
+}
+
+pub fn issue_account_jwt(
+    user_id: Uuid,
+    tenant_id: Option<Uuid>,
+    role: Role,
+    is_platform_admin: bool,
     secret: &str,
     issuer: &str,
     ttl_hours: i64,
@@ -85,6 +123,7 @@ pub fn issue_jwt(
         sub: user_id,
         tenant_id,
         role,
+        is_platform_admin,
         iss: issuer.to_string(),
         iat: now.timestamp(),
         exp: (now + Duration::hours(ttl_hours)).timestamp(),
@@ -191,6 +230,31 @@ pub fn verify_qr_payload(
     Ok(payload)
 }
 
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn generate_otp_code() -> String {
+    let mut bytes = [0u8; 4];
+    OsRng.fill_bytes(&mut bytes);
+    let num = u32::from_le_bytes(bytes) % 1_000_000;
+    format!("{num:06}")
+}
+
+pub fn generate_opaque_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +309,34 @@ mod tests {
         )
         .expect("verify jwt");
         assert_eq!(claims.sub, user_id);
-        assert_eq!(claims.tenant_id, tenant_id);
+        assert_eq!(claims.tenant_id, Some(tenant_id));
         assert_eq!(claims.role, Role::Dispatcher);
+        assert!(!claims.is_platform_admin);
+
+        let admin_token = issue_account_jwt(
+            user_id,
+            None,
+            Role::PlatformAdmin,
+            true,
+            "my-test-secret-key-at-least-32-bytes",
+            "just-traveling",
+            24,
+        )
+        .expect("issue admin jwt");
+        let admin_claims = verify_jwt(
+            &admin_token,
+            "my-test-secret-key-at-least-32-bytes",
+            "just-traveling",
+        )
+        .expect("verify admin jwt");
+        assert!(admin_claims.is_platform_admin);
+        assert_eq!(admin_claims.tenant_id, None);
+        assert_eq!(admin_claims.role, Role::PlatformAdmin);
+
+        let otp = generate_otp_code();
+        assert_eq!(otp.len(), 6);
+        assert!(otp.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(sha256_hex("abc").len(), 64);
+        assert!(generate_opaque_token().len() >= 40);
     }
 }

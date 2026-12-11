@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use jt_booking::release_expired_locks;
 use jt_db::{connect_postgres, connect_redis, run_migrations};
+use jt_ops::ensure_super_admin;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -32,11 +33,16 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Running SQLx migrations...");
         run_migrations(migrate_url).await?;
     }
-    tracing::info!("Connecting to PostgreSQL and Redis...");
+    tracing::info!(app_env = %cfg.app_env, "Connecting to PostgreSQL and Redis...");
 
     let db = connect_postgres(&cfg.database_url, 20).await?;
     let redis = connect_redis(&cfg.redis_url).await?;
     let (live_tx, _) = broadcast::channel(512);
+
+    if let (Some(email), Some(password)) = (&cfg.super_admin_email, &cfg.super_admin_password) {
+        let admin_id = ensure_super_admin(&db, email, password, &cfg.super_admin_name).await?;
+        tracing::info!(%admin_id, email = %email, "Platform super admin account bootstrapped");
+    }
 
     let state = AppState {
         db: db.clone(),
@@ -47,6 +53,9 @@ async fn main() -> anyhow::Result<()> {
         live_tx,
         jwt_secret: cfg.jwt_secret.clone(),
         jwt_issuer: cfg.jwt_issuer.clone(),
+        jwt_ttl_hours: cfg.jwt_ttl_hours,
+        refresh_token_ttl_days: cfg.refresh_token_ttl_days,
+        expose_debug_verification_codes: cfg.expose_debug_verification_codes,
         google_routes_api_key: cfg.google_routes_api_key.clone(),
     };
 

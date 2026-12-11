@@ -21,6 +21,20 @@ pub async fn connect_redis(redis_url: &str) -> AppResult<ConnectionManager> {
         .map_err(|e| AppError::Internal(format!("Redis connection failed: {e}")))
 }
 
+async fn begin_rls_tx(
+    pool: &PgPool,
+    setting: &str,
+    value: Uuid,
+) -> AppResult<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config($1, $2, true)")
+        .bind(setting)
+        .bind(value.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// Begins a transaction and sets PostgreSQL's transaction-local `app.current_tenant`
 /// so Row-Level Security (RLS) policies isolate all queries to `tenant_id` without
 /// leaking session state across pooled connections.
@@ -28,12 +42,17 @@ pub async fn begin_tenant_tx(
     pool: &PgPool,
     tenant_id: Uuid,
 ) -> AppResult<Transaction<'static, Postgres>> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT set_config('app.current_tenant', $1, true)")
-        .bind(tenant_id.to_string())
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
+    begin_rls_tx(pool, "app.current_tenant", tenant_id).await
+}
+
+/// Begins a transaction and sets PostgreSQL's transaction-local `app.current_user`
+/// so user-scoped RLS policies (such as inspecting or cleaning up one's own
+/// `tenant_memberships`) work safely without leaking state across pooled connections.
+pub async fn begin_user_tx(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> AppResult<Transaction<'static, Postgres>> {
+    begin_rls_tx(pool, "app.current_user", user_id).await
 }
 
 /// Runs embedded SQL migrations from `migrations/` using a migration-privileged pool.
