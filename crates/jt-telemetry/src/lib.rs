@@ -335,6 +335,69 @@ pub async fn get_live_trip_snapshot(
     }
 }
 
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FleetBusLiveItem {
+    pub trip_id: Uuid,
+    pub route_code: String,
+    pub route_name: String,
+    pub bus_id: Uuid,
+    pub bus_plate: String,
+    pub departure_at: DateTime<Utc>,
+    pub status: String,
+    pub live_snapshot: Option<LiveTripSnapshot>,
+}
+
+/// Returns active/upcoming trips for the tenant paired with their latest Redis live telemetry snapshot.
+pub async fn get_fleet_live_snapshot(
+    pool: &PgPool,
+    redis: &mut ConnectionManager,
+    tenant_id: Uuid,
+) -> AppResult<Vec<FleetBusLiveItem>> {
+    #[derive(FromRow)]
+    struct ActiveTripRow {
+        trip_id: Uuid,
+        route_code: String,
+        route_name: String,
+        bus_id: Uuid,
+        bus_plate: String,
+        departure_at: DateTime<Utc>,
+        status: String,
+    }
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let trips: Vec<ActiveTripRow> = sqlx::query_as(
+        r#"
+        SELECT t.id AS trip_id, r.code AS route_code, r.name AS route_name,
+               t.bus_id, b.plate_number AS bus_plate, t.departure_at, t.status
+        FROM trips t
+        JOIN routes r ON r.id = t.route_id
+        JOIN buses b ON b.id = t.bus_id
+        WHERE t.status IN ('SCHEDULED', 'BOARDING', 'IN_TRANSIT')
+        ORDER BY t.departure_at ASC
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut items = Vec::with_capacity(trips.len());
+    for trip in trips {
+        let live_snapshot = get_live_trip_snapshot(redis, trip.trip_id).await?;
+        items.push(FleetBusLiveItem {
+            trip_id: trip.trip_id,
+            route_code: trip.route_code,
+            route_name: trip.route_name,
+            bus_id: trip.bus_id,
+            bus_plate: trip.bus_plate,
+            departure_at: trip.departure_at,
+            status: trip.status,
+            live_snapshot,
+        });
+    }
+
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

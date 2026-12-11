@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use jt_core::{generate_tenant_keypair, hash_password, AppError, AppResult, Role};
 use jt_db::begin_tenant_tx;
 use rust_decimal::Decimal;
@@ -92,6 +92,30 @@ pub struct SeatLayoutSummaryDto {
     pub seats_count: i64,
 }
 
+#[derive(Debug, Serialize, FromRow, ToSchema)]
+pub struct SeatDto {
+    pub id: Uuid,
+    pub seat_number: String,
+    pub deck: i16,
+    pub row_idx: i16,
+    pub col_idx: i16,
+    pub seat_position: String,
+    pub seat_tier: String,
+    pub price_multiplier: f64,
+    pub is_bookable: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SeatLayoutDetailDto {
+    pub id: Uuid,
+    pub name: String,
+    pub rows_count: i32,
+    pub cols_count: i32,
+    pub decks_count: i32,
+    pub layout_meta: serde_json::Value,
+    pub seats: Vec<SeatDto>,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateBusRequest {
     pub layout_id: Uuid,
@@ -99,6 +123,16 @@ pub struct CreateBusRequest {
     pub fleet_code: Option<String>,
     pub model: Option<String>,
     pub amenities: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateBusRequest {
+    pub layout_id: Option<Uuid>,
+    pub plate_number: Option<String>,
+    pub fleet_code: Option<String>,
+    pub model: Option<String>,
+    pub amenities: Option<Vec<String>>,
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Serialize, FromRow, ToSchema)]
@@ -240,6 +274,101 @@ pub struct TripCreated {
     pub inventory_rows_created: usize,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AssignTripCrewRequest {
+    pub driver_id: Option<Uuid>,
+    pub conductor_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateStaffRequest {
+    pub email: String,
+    pub full_name: String,
+    pub phone: Option<String>,
+    pub password: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateStaffRequest {
+    pub full_name: Option<String>,
+    pub phone: Option<String>,
+    pub role: Option<Role>,
+    pub is_active: Option<bool>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StaffMemberDto {
+    pub user_id: Uuid,
+    pub email: String,
+    pub full_name: String,
+    pub phone: Option<String>,
+    pub role: Role,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateScheduleRequest {
+    pub route_id: Uuid,
+    pub bus_id: Uuid,
+    pub driver_id: Option<Uuid>,
+    pub conductor_id: Option<Uuid>,
+    pub name: String,
+    pub days_of_week: Vec<i16>,
+    pub departure_time: NaiveTime,
+    pub effective_from: NaiveDate,
+    pub effective_until: NaiveDate,
+}
+
+#[derive(Debug, Serialize, FromRow, ToSchema)]
+pub struct ScheduleDto {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub route_id: Uuid,
+    pub route_code: String,
+    pub route_name: String,
+    pub bus_id: Uuid,
+    pub bus_plate: String,
+    pub driver_id: Option<Uuid>,
+    pub conductor_id: Option<Uuid>,
+    pub name: String,
+    pub days_of_week: Vec<i16>,
+    pub departure_time: NaiveTime,
+    pub effective_from: NaiveDate,
+    pub effective_until: NaiveDate,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct GenerateTripsRequest {
+    pub from_date: NaiveDate,
+    pub to_date: NaiveDate,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GenerateTripsResponse {
+    pub schedule_id: Uuid,
+    pub trips_created: usize,
+    pub skipped_existing: usize,
+    pub trip_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SeatBlockRequest {
+    pub seat_ids: Vec<Uuid>,
+    pub from_stop_seq: i32,
+    pub to_stop_seq: i32,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SeatBlockResponse {
+    pub trip_id: Uuid,
+    pub seats_affected: usize,
+    pub segments_updated: usize,
+}
+
 pub async fn onboard_tenant(
     pool: &PgPool,
     req: OnboardTenantRequest,
@@ -319,6 +448,25 @@ pub async fn onboard_tenant(
         slug: req.slug.trim().to_lowercase(),
         public_key_ed25519_hex: pub_key.iter().map(|b| format!("{b:02x}")).collect(),
     })
+}
+
+pub async fn get_tenant_config(pool: &PgPool, tenant_id: Uuid) -> AppResult<TenantConfigDto> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let cfg: TenantConfigDto = sqlx::query_as(
+        r#"
+        SELECT tenant_id, currency, timezone, seat_hold_secs, max_seats_per_order,
+               max_speed_kmh, branding, refund_policy, pricing_rules
+        FROM tenant_configs
+        WHERE tenant_id = $1
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Tenant config not found".to_string()))?;
+
+    tx.commit().await?;
+    Ok(cfg)
 }
 
 pub async fn update_tenant_config(
@@ -441,6 +589,88 @@ pub async fn list_seat_layouts(
     .await?;
     tx.commit().await?;
     Ok(layouts)
+}
+
+pub async fn get_seat_layout(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    layout_id: Uuid,
+) -> AppResult<SeatLayoutDetailDto> {
+    #[derive(FromRow)]
+    struct RawLayoutRow {
+        id: Uuid,
+        name: String,
+        rows_count: i32,
+        cols_count: i32,
+        decks_count: i32,
+        layout_meta: serde_json::Value,
+    }
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let layout: RawLayoutRow = sqlx::query_as(
+        r#"
+        SELECT id, name, rows_count, cols_count, decks_count, layout_meta
+        FROM seat_layouts
+        WHERE id = $1
+        "#,
+    )
+    .bind(layout_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Seat layout not found".to_string()))?;
+
+    let seats: Vec<SeatDto> = sqlx::query_as(
+        r#"
+        SELECT id, seat_number, deck, row_idx, col_idx, seat_position, seat_tier,
+               price_multiplier::float8 AS price_multiplier, is_bookable
+        FROM seats
+        WHERE layout_id = $1
+        ORDER BY deck ASC, row_idx ASC, col_idx ASC
+        "#,
+    )
+    .bind(layout_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(SeatLayoutDetailDto {
+        id: layout.id,
+        name: layout.name,
+        rows_count: layout.rows_count,
+        cols_count: layout.cols_count,
+        decks_count: layout.decks_count,
+        layout_meta: layout.layout_meta,
+        seats,
+    })
+}
+
+pub async fn delete_seat_layout(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    layout_id: Uuid,
+) -> AppResult<()> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let in_use: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM buses WHERE layout_id = $1)")
+            .bind(layout_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if in_use {
+        return Err(AppError::Conflict(
+            "Seat layout cannot be deleted because it is assigned to existing buses".to_string(),
+        ));
+    }
+
+    let res = sqlx::query("DELETE FROM seat_layouts WHERE id = $1")
+        .bind(layout_id)
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Seat layout not found".to_string()));
+    }
+
+    tx.commit().await?;
+    Ok(())
 }
 
 fn validate_coordinates(lat: f64, lon: f64) -> AppResult<()> {
@@ -718,6 +948,115 @@ pub async fn list_buses(pool: &PgPool, tenant_id: Uuid) -> AppResult<Vec<BusDto>
     .await?;
     tx.commit().await?;
     Ok(buses)
+}
+
+pub async fn get_bus(pool: &PgPool, tenant_id: Uuid, bus_id: Uuid) -> AppResult<BusDto> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let bus: BusDto = sqlx::query_as(
+        r#"
+        SELECT id, tenant_id, layout_id, plate_number, fleet_code, model, amenities, status
+        FROM buses
+        WHERE id = $1
+        "#,
+    )
+    .bind(bus_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Bus not found".to_string()))?;
+
+    tx.commit().await?;
+    Ok(bus)
+}
+
+pub async fn update_bus(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    bus_id: Uuid,
+    req: UpdateBusRequest,
+) -> AppResult<BusDto> {
+    let normalized_status = match req.status {
+        Some(s) => {
+            let up = s.trim().to_uppercase();
+            if !matches!(up.as_str(), "ACTIVE" | "MAINTENANCE" | "RETIRED") {
+                return Err(AppError::Validation(
+                    "Bus status must be one of ACTIVE, MAINTENANCE, RETIRED".to_string(),
+                ));
+            }
+            Some(up)
+        }
+        None => None,
+    };
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+
+    if let Some(layout_id) = req.layout_id {
+        let layout_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM seat_layouts WHERE id = $1)")
+                .bind(layout_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !layout_exists {
+            return Err(AppError::NotFound(
+                "Seat layout not found for this tenant".to_string(),
+            ));
+        }
+    }
+
+    let bus: BusDto = sqlx::query_as(
+        r#"
+        UPDATE buses
+        SET layout_id = COALESCE($2, layout_id),
+            plate_number = COALESCE($3, plate_number),
+            fleet_code = COALESCE($4, fleet_code),
+            model = COALESCE($5, model),
+            amenities = COALESCE($6, amenities),
+            status = COALESCE($7, status)
+        WHERE id = $1
+        RETURNING id, tenant_id, layout_id, plate_number, fleet_code, model, amenities, status
+        "#,
+    )
+    .bind(bus_id)
+    .bind(req.layout_id)
+    .bind(req.plate_number.map(|p| p.trim().to_string()))
+    .bind(req.fleet_code)
+    .bind(req.model)
+    .bind(req.amenities)
+    .bind(normalized_status)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Bus not found".to_string()))?;
+
+    tx.commit().await?;
+    Ok(bus)
+}
+
+pub async fn delete_bus(pool: &PgPool, tenant_id: Uuid, bus_id: Uuid) -> AppResult<()> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let in_use: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(SELECT 1 FROM trips WHERE bus_id = $1)
+            OR EXISTS(SELECT 1 FROM schedules WHERE bus_id = $1)
+        "#,
+    )
+    .bind(bus_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if in_use {
+        return Err(AppError::Conflict(
+            "Bus cannot be deleted because it is used by existing trips or schedules".to_string(),
+        ));
+    }
+
+    let res = sqlx::query("DELETE FROM buses WHERE id = $1")
+        .bind(bus_id)
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Bus not found".to_string()));
+    }
+
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn create_stop(
@@ -1055,20 +1394,18 @@ pub async fn delete_route(pool: &PgPool, tenant_id: Uuid, route_id: Uuid) -> App
     Ok(())
 }
 
-/// Creates a concrete trip, materializes planned `trip_stops`, and populates the
-/// multi-segment `seat_availability` matrix for every bookable seat on the bus.
-pub async fn create_trip(
-    pool: &PgPool,
-    tenant_id: Uuid,
-    req: CreateTripRequest,
-) -> AppResult<TripCreated> {
-    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
-
+async fn verify_trip_references(
+    tx: &mut Transaction<'_, Postgres>,
+    route_id: Uuid,
+    bus_id: Uuid,
+    driver_id: Option<Uuid>,
+    conductor_id: Option<Uuid>,
+) -> AppResult<()> {
     // Explicit tenant-scoped checks because PostgreSQL FK triggers bypass RLS.
     let route_exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM routes WHERE id = $1)")
-            .bind(req.route_id)
-            .fetch_one(&mut *tx)
+            .bind(route_id)
+            .fetch_one(&mut **tx)
             .await?;
     if !route_exists {
         return Err(AppError::NotFound(
@@ -1078,8 +1415,8 @@ pub async fn create_trip(
 
     let bus_exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM buses WHERE id = $1)")
-            .bind(req.bus_id)
-            .fetch_one(&mut *tx)
+            .bind(bus_id)
+            .fetch_one(&mut **tx)
             .await?;
     if !bus_exists {
         return Err(AppError::NotFound(
@@ -1087,13 +1424,22 @@ pub async fn create_trip(
         ));
     }
 
-    for (label, user_opt) in [("driver_id", req.driver_id), ("conductor_id", req.conductor_id)] {
+    verify_crew_members(tx, driver_id, conductor_id).await?;
+    Ok(())
+}
+
+async fn verify_crew_members(
+    tx: &mut Transaction<'_, Postgres>,
+    driver_id: Option<Uuid>,
+    conductor_id: Option<Uuid>,
+) -> AppResult<()> {
+    for (label, user_opt) in [("driver_id", driver_id), ("conductor_id", conductor_id)] {
         if let Some(uid) = user_opt {
             let member_exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM tenant_memberships WHERE user_id = $1 AND is_active = TRUE)",
             )
             .bind(uid)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             if !member_exists {
                 return Err(AppError::NotFound(format!(
@@ -1101,6 +1447,33 @@ pub async fn create_trip(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+async fn materialize_trip_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    route_id: Uuid,
+    bus_id: Uuid,
+    driver_id: Option<Uuid>,
+    conductor_id: Option<Uuid>,
+    departure_at: DateTime<Utc>,
+) -> AppResult<TripCreated> {
+    let route_stops: Vec<(Uuid, i32, i32, i32)> = sqlx::query_as(
+        r#"
+        SELECT stop_id, stop_sequence, offset_minutes, dwell_minutes
+        FROM route_stops
+        WHERE route_id = $1
+        ORDER BY stop_sequence ASC
+        "#,
+    )
+    .bind(route_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if route_stops.len() < 2 {
+        return Err(AppError::Validation("Route must have at least 2 stops".to_string()));
     }
 
     let trip_id: Uuid = sqlx::query_scalar(
@@ -1111,32 +1484,16 @@ pub async fn create_trip(
         "#,
     )
     .bind(tenant_id)
-    .bind(req.route_id)
-    .bind(req.bus_id)
-    .bind(req.driver_id)
-    .bind(req.conductor_id)
-    .bind(req.departure_at)
-    .fetch_one(&mut *tx)
+    .bind(route_id)
+    .bind(bus_id)
+    .bind(driver_id)
+    .bind(conductor_id)
+    .bind(departure_at)
+    .fetch_one(&mut **tx)
     .await?;
-
-    let route_stops: Vec<(Uuid, i32, i32, i32)> = sqlx::query_as(
-        r#"
-        SELECT stop_id, stop_sequence, offset_minutes, dwell_minutes
-        FROM route_stops
-        WHERE route_id = $1
-        ORDER BY stop_sequence ASC
-        "#,
-    )
-    .bind(req.route_id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    if route_stops.len() < 2 {
-        return Err(AppError::Validation("Route must have at least 2 stops".to_string()));
-    }
 
     for (stop_id, seq, offset_mins, dwell_mins) in &route_stops {
-        let planned_arr = req.departure_at + Duration::minutes(i64::from(*offset_mins));
+        let planned_arr = departure_at + Duration::minutes(i64::from(*offset_mins));
         let planned_dep = planned_arr + Duration::minutes(i64::from(*dwell_mins));
         sqlx::query(
             r#"
@@ -1153,7 +1510,7 @@ pub async fn create_trip(
         .bind(seq)
         .bind(planned_arr)
         .bind(planned_dep)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
@@ -1173,17 +1530,65 @@ pub async fn create_trip(
     .bind(tenant_id)
     .bind(trip_id)
     .bind(segments_count as i32)
-    .bind(req.bus_id)
-    .execute(&mut *tx)
+    .bind(bus_id)
+    .execute(&mut **tx)
     .await?;
-
-    tx.commit().await?;
 
     Ok(TripCreated {
         trip_id,
         segments_count,
         inventory_rows_created: inserted.rows_affected() as usize,
     })
+}
+
+async fn fetch_trip_dto(tx: &mut Transaction<'_, Postgres>, trip_id: Uuid) -> AppResult<TripDto> {
+    sqlx::query_as(
+        r#"
+        SELECT t.id, t.tenant_id, t.route_id, r.code AS route_code, r.name AS route_name,
+               t.bus_id, b.plate_number AS bus_plate, t.driver_id, t.conductor_id,
+               t.departure_at, t.status
+        FROM trips t
+        JOIN routes r ON r.id = t.route_id
+        JOIN buses b ON b.id = t.bus_id
+        WHERE t.id = $1
+        "#,
+    )
+    .bind(trip_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Trip not found".to_string()))
+}
+
+/// Creates a concrete trip, materializes planned `trip_stops`, and populates the
+/// multi-segment `seat_availability` matrix for every bookable seat on the bus.
+pub async fn create_trip(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    req: CreateTripRequest,
+) -> AppResult<TripCreated> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    verify_trip_references(
+        &mut tx,
+        req.route_id,
+        req.bus_id,
+        req.driver_id,
+        req.conductor_id,
+    )
+    .await?;
+
+    let created = materialize_trip_in_tx(
+        &mut tx,
+        tenant_id,
+        req.route_id,
+        req.bus_id,
+        req.driver_id,
+        req.conductor_id,
+        req.departure_at,
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(created)
 }
 
 pub async fn list_trips(
@@ -1245,23 +1650,618 @@ pub async fn update_trip_status(
         return Err(AppError::NotFound("Trip not found".to_string()));
     }
 
-    let trip: TripDto = sqlx::query_as(
+    let trip = fetch_trip_dto(&mut tx, trip_id).await?;
+    tx.commit().await?;
+    Ok(trip)
+}
+
+pub async fn assign_trip_crew(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    trip_id: Uuid,
+    req: AssignTripCrewRequest,
+) -> AppResult<TripDto> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    verify_crew_members(&mut tx, req.driver_id, req.conductor_id).await?;
+
+    let updated = sqlx::query(
         r#"
-        SELECT t.id, t.tenant_id, t.route_id, r.code AS route_code, r.name AS route_name,
-               t.bus_id, b.plate_number AS bus_plate, t.driver_id, t.conductor_id,
-               t.departure_at, t.status
-        FROM trips t
-        JOIN routes r ON r.id = t.route_id
-        JOIN buses b ON b.id = t.bus_id
-        WHERE t.id = $1
+        UPDATE trips
+        SET driver_id = COALESCE($2, driver_id),
+            conductor_id = COALESCE($3, conductor_id)
+        WHERE id = $1
         "#,
     )
     .bind(trip_id)
+    .bind(req.driver_id)
+    .bind(req.conductor_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound("Trip not found".to_string()));
+    }
+
+    let trip = fetch_trip_dto(&mut tx, trip_id).await?;
+    tx.commit().await?;
+    Ok(trip)
+}
+
+fn parse_role(role_str: &str) -> AppResult<Role> {
+    serde_json::from_value(serde_json::Value::String(role_str.to_string()))
+        .map_err(|_| AppError::Internal("Unknown membership role".to_string()))
+}
+
+pub async fn create_staff_member(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    req: CreateStaffRequest,
+) -> AppResult<StaffMemberDto> {
+    if req.role == Role::Passenger {
+        return Err(AppError::Validation(
+            "Staff role cannot be PASSENGER".to_string(),
+        ));
+    }
+    let email = req.email.trim().to_lowercase();
+    let full_name = req.full_name.trim().to_string();
+    if email.is_empty() || full_name.is_empty() || req.password.len() < 8 {
+        return Err(AppError::Validation(
+            "Valid email, full_name, and password (min 8 chars) are required".to_string(),
+        ));
+    }
+
+    let password_hash = hash_password(&req.password)?;
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+
+    let user_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (email, phone, full_name, password_hash)
+        VALUES ($1, $2, $3, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(&email)
+    .bind(&req.phone)
+    .bind(&full_name)
+    .bind(&password_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let created_at: DateTime<Utc> = sqlx::query_scalar(
+        r#"
+        INSERT INTO tenant_memberships (tenant_id, user_id, role)
+        VALUES ($1, $2, $3)
+        RETURNING created_at
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .bind(req.role.as_db_str())
     .fetch_one(&mut *tx)
     .await?;
 
     tx.commit().await?;
-    Ok(trip)
+
+    Ok(StaffMemberDto {
+        user_id,
+        email,
+        full_name,
+        phone: req.phone,
+        role: req.role,
+        is_active: true,
+        created_at,
+    })
+}
+
+pub async fn list_staff_members(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    role: Option<Role>,
+) -> AppResult<Vec<StaffMemberDto>> {
+    #[derive(FromRow)]
+    struct RawStaffRow {
+        user_id: Uuid,
+        email: String,
+        full_name: String,
+        phone: Option<String>,
+        role: String,
+        is_active: bool,
+        created_at: DateTime<Utc>,
+    }
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let role_filter = role.map(|r| r.as_db_str().to_string());
+
+    let rows: Vec<RawStaffRow> = sqlx::query_as(
+        r#"
+        SELECT u.id AS user_id, u.email, u.full_name, u.phone, tm.role, tm.is_active, tm.created_at
+        FROM tenant_memberships tm
+        JOIN users u ON u.id = tm.user_id
+        WHERE tm.role <> 'PASSENGER'
+          AND ($1::text IS NULL OR tm.role = $1)
+        ORDER BY tm.created_at DESC
+        "#,
+    )
+    .bind(role_filter)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    rows.into_iter()
+        .map(|r| {
+            Ok(StaffMemberDto {
+                user_id: r.user_id,
+                email: r.email,
+                full_name: r.full_name,
+                phone: r.phone,
+                role: parse_role(&r.role)?,
+                is_active: r.is_active,
+                created_at: r.created_at,
+            })
+        })
+        .collect()
+}
+
+pub async fn update_staff_member(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    req: UpdateStaffRequest,
+) -> AppResult<StaffMemberDto> {
+    if req.role == Some(Role::Passenger) {
+        return Err(AppError::Validation(
+            "Staff role cannot be changed to PASSENGER".to_string(),
+        ));
+    }
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+
+    let existing: (String, bool) = sqlx::query_as(
+        "SELECT role, is_active FROM tenant_memberships WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Staff member not found".to_string()))?;
+
+    // Guard against removing or deactivating the last active TENANT_OWNER
+    let demoting_owner = existing.0 == "TENANT_OWNER"
+        && (req.is_active == Some(false)
+            || req.role.is_some_and(|r| r != Role::TenantOwner));
+    if demoting_owner {
+        let other_owners: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM tenant_memberships
+            WHERE role = 'TENANT_OWNER' AND is_active = TRUE AND user_id <> $1
+            "#,
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if other_owners == 0 {
+            return Err(AppError::Conflict(
+                "Cannot demote or deactivate the last active TENANT_OWNER".to_string(),
+            ));
+        }
+    }
+
+    if req.full_name.is_some() || req.phone.is_some() {
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET full_name = COALESCE($2, full_name),
+                phone = COALESCE($3, phone),
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(user_id)
+        .bind(req.full_name.map(|n| n.trim().to_string()))
+        .bind(req.phone)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE tenant_memberships
+        SET role = COALESCE($2, role),
+            is_active = COALESCE($3, is_active)
+        WHERE user_id = $1
+        "#,
+    )
+    .bind(user_id)
+    .bind(req.role.map(|r| r.as_db_str().to_string()))
+    .bind(req.is_active)
+    .execute(&mut *tx)
+    .await?;
+
+    #[derive(FromRow)]
+    struct RawStaffRow {
+        user_id: Uuid,
+        email: String,
+        full_name: String,
+        phone: Option<String>,
+        role: String,
+        is_active: bool,
+        created_at: DateTime<Utc>,
+    }
+
+    let row: RawStaffRow = sqlx::query_as(
+        r#"
+        SELECT u.id AS user_id, u.email, u.full_name, u.phone, tm.role, tm.is_active, tm.created_at
+        FROM tenant_memberships tm
+        JOIN users u ON u.id = tm.user_id
+        WHERE tm.user_id = $1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(StaffMemberDto {
+        user_id: row.user_id,
+        email: row.email,
+        full_name: row.full_name,
+        phone: row.phone,
+        role: parse_role(&row.role)?,
+        is_active: row.is_active,
+        created_at: row.created_at,
+    })
+}
+
+fn validate_schedule_days(days: &[i16]) -> AppResult<Vec<i16>> {
+    if days.is_empty() {
+        return Err(AppError::Validation(
+            "days_of_week must contain at least one weekday (1=Mon .. 7=Sun)".to_string(),
+        ));
+    }
+    let mut unique = HashSet::with_capacity(days.len());
+    let mut normalized = Vec::with_capacity(days.len());
+    for &d in days {
+        if !(1..=7).contains(&d) {
+            return Err(AppError::Validation(
+                "days_of_week values must be between 1 (Mon) and 7 (Sun)".to_string(),
+            ));
+        }
+        if unique.insert(d) {
+            normalized.push(d);
+        }
+    }
+    normalized.sort_unstable();
+    Ok(normalized)
+}
+
+pub async fn create_schedule(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    req: CreateScheduleRequest,
+) -> AppResult<ScheduleDto> {
+    let days = validate_schedule_days(&req.days_of_week)?;
+    if req.effective_until < req.effective_from {
+        return Err(AppError::Validation(
+            "effective_until must be on or after effective_from".to_string(),
+        ));
+    }
+    if req.name.trim().is_empty() {
+        return Err(AppError::Validation("Schedule name is required".to_string()));
+    }
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    verify_trip_references(
+        &mut tx,
+        req.route_id,
+        req.bus_id,
+        req.driver_id,
+        req.conductor_id,
+    )
+    .await?;
+
+    let schedule_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO schedules (
+            tenant_id, route_id, bus_id, driver_id, conductor_id,
+            name, days_of_week, departure_time, effective_from, effective_until
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING id
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(req.route_id)
+    .bind(req.bus_id)
+    .bind(req.driver_id)
+    .bind(req.conductor_id)
+    .bind(req.name.trim())
+    .bind(&days)
+    .bind(req.departure_time)
+    .bind(req.effective_from)
+    .bind(req.effective_until)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let schedule: ScheduleDto = sqlx::query_as(
+        r#"
+        SELECT s.id, s.tenant_id, s.route_id, r.code AS route_code, r.name AS route_name,
+               s.bus_id, b.plate_number AS bus_plate, s.driver_id, s.conductor_id,
+               s.name, s.days_of_week, s.departure_time, s.effective_from, s.effective_until, s.is_active
+        FROM schedules s
+        JOIN routes r ON r.id = s.route_id
+        JOIN buses b ON b.id = s.bus_id
+        WHERE s.id = $1
+        "#,
+    )
+    .bind(schedule_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(schedule)
+}
+
+pub async fn list_schedules(pool: &PgPool, tenant_id: Uuid) -> AppResult<Vec<ScheduleDto>> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let schedules: Vec<ScheduleDto> = sqlx::query_as(
+        r#"
+        SELECT s.id, s.tenant_id, s.route_id, r.code AS route_code, r.name AS route_name,
+               s.bus_id, b.plate_number AS bus_plate, s.driver_id, s.conductor_id,
+               s.name, s.days_of_week, s.departure_time, s.effective_from, s.effective_until, s.is_active
+        FROM schedules s
+        JOIN routes r ON r.id = s.route_id
+        JOIN buses b ON b.id = s.bus_id
+        ORDER BY s.created_at DESC
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(schedules)
+}
+
+pub async fn delete_schedule(pool: &PgPool, tenant_id: Uuid, schedule_id: Uuid) -> AppResult<()> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let res = sqlx::query("DELETE FROM schedules WHERE id = $1")
+        .bind(schedule_id)
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Schedule not found".to_string()));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Materializes concrete trips (and `trip_stops` + `seat_availability`) for a schedule
+/// across `[from_date, to_date]` clamped to the schedule's effective date window.
+/// Skips dates that already have a trip on the same route, bus, and departure timestamp.
+pub async fn generate_trips_from_schedule(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    schedule_id: Uuid,
+    req: GenerateTripsRequest,
+) -> AppResult<GenerateTripsResponse> {
+    if req.to_date < req.from_date {
+        return Err(AppError::Validation(
+            "to_date must be on or after from_date".to_string(),
+        ));
+    }
+    if (req.to_date - req.from_date).num_days() > 90 {
+        return Err(AppError::Validation(
+            "Cannot generate more than 90 days of trips in one request".to_string(),
+        ));
+    }
+
+    #[derive(FromRow)]
+    struct ScheduleRow {
+        route_id: Uuid,
+        bus_id: Uuid,
+        driver_id: Option<Uuid>,
+        conductor_id: Option<Uuid>,
+        days_of_week: Vec<i16>,
+        departure_time: NaiveTime,
+        effective_from: NaiveDate,
+        effective_until: NaiveDate,
+        is_active: bool,
+    }
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let sched: ScheduleRow = sqlx::query_as(
+        r#"
+        SELECT route_id, bus_id, driver_id, conductor_id,
+               days_of_week, departure_time, effective_from, effective_until, is_active
+        FROM schedules
+        WHERE id = $1
+        "#,
+    )
+    .bind(schedule_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Schedule not found".to_string()))?;
+
+    if !sched.is_active {
+        return Err(AppError::Conflict("Schedule is inactive".to_string()));
+    }
+
+    let start = req.from_date.max(sched.effective_from);
+    let end = req.to_date.min(sched.effective_until);
+    let mut trip_ids = Vec::new();
+    let mut skipped_existing = 0usize;
+
+    let mut cursor = start;
+    while cursor <= end {
+        let iso_day = cursor.weekday().number_from_monday() as i16;
+        if sched.days_of_week.contains(&iso_day) {
+            let departure_at =
+                DateTime::<Utc>::from_naive_utc_and_offset(cursor.and_time(sched.departure_time), Utc);
+
+            let already_exists: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM trips
+                    WHERE route_id = $1 AND bus_id = $2 AND departure_at = $3
+                      AND status <> 'CANCELLED'
+                )
+                "#,
+            )
+            .bind(sched.route_id)
+            .bind(sched.bus_id)
+            .bind(departure_at)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if already_exists {
+                skipped_existing += 1;
+            } else {
+                let created = materialize_trip_in_tx(
+                    &mut tx,
+                    tenant_id,
+                    sched.route_id,
+                    sched.bus_id,
+                    sched.driver_id,
+                    sched.conductor_id,
+                    departure_at,
+                )
+                .await?;
+                trip_ids.push(created.trip_id);
+            }
+        }
+        cursor += Duration::days(1);
+    }
+
+    tx.commit().await?;
+
+    Ok(GenerateTripsResponse {
+        schedule_id,
+        trips_created: trip_ids.len(),
+        skipped_existing,
+        trip_ids,
+    })
+}
+
+/// Blocks specific seats on a trip (e.g., reserved for relief crew or VIPs) across `[from_stop_seq, to_stop_seq)`.
+pub async fn block_trip_seats(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    trip_id: Uuid,
+    req: SeatBlockRequest,
+) -> AppResult<SeatBlockResponse> {
+    if req.seat_ids.is_empty() || req.from_stop_seq >= req.to_stop_seq {
+        return Err(AppError::Validation(
+            "Provide at least one seat_id and valid stop sequence range".to_string(),
+        ));
+    }
+
+    let expected_segments = (req.to_stop_seq - req.from_stop_seq) as usize;
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let now = Utc::now();
+    let mut segments_updated = 0usize;
+
+    for seat_id in &req.seat_ids {
+        let rows: Vec<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            r#"
+            SELECT status, expires_at
+            FROM seat_availability
+            WHERE trip_id = $1 AND seat_id = $2
+              AND segment_seq >= $3 AND segment_seq < $4
+            FOR UPDATE
+            "#,
+        )
+        .bind(trip_id)
+        .bind(seat_id)
+        .bind(req.from_stop_seq)
+        .bind(req.to_stop_seq)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if rows.len() != expected_segments {
+            return Err(AppError::NotFound(
+                "Trip or seat inventory missing for requested segment range".to_string(),
+            ));
+        }
+
+        let can_block = rows.iter().all(|(status, exp)| {
+            status == "AVAILABLE" || (status == "LOCKED" && exp.is_some_and(|t| t <= now))
+        });
+        if !can_block {
+            return Err(AppError::Conflict(
+                "One or more seats are already booked, locked, or blocked".to_string(),
+            ));
+        }
+
+        let res = sqlx::query(
+            r#"
+            UPDATE seat_availability
+            SET status = 'BLOCKED',
+                hold_id = NULL,
+                expires_at = NULL,
+                block_reason = $5
+            WHERE trip_id = $1 AND seat_id = $2
+              AND segment_seq >= $3 AND segment_seq < $4
+            "#,
+        )
+        .bind(trip_id)
+        .bind(seat_id)
+        .bind(req.from_stop_seq)
+        .bind(req.to_stop_seq)
+        .bind(&req.reason)
+        .execute(&mut *tx)
+        .await?;
+        segments_updated += res.rows_affected() as usize;
+    }
+
+    tx.commit().await?;
+
+    Ok(SeatBlockResponse {
+        trip_id,
+        seats_affected: req.seat_ids.len(),
+        segments_updated,
+    })
+}
+
+/// Releases previously blocked seats back to `AVAILABLE`.
+pub async fn unblock_trip_seats(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    trip_id: Uuid,
+    req: SeatBlockRequest,
+) -> AppResult<SeatBlockResponse> {
+    if req.seat_ids.is_empty() || req.from_stop_seq >= req.to_stop_seq {
+        return Err(AppError::Validation(
+            "Provide at least one seat_id and valid stop sequence range".to_string(),
+        ));
+    }
+
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let res = sqlx::query(
+        r#"
+        UPDATE seat_availability
+        SET status = 'AVAILABLE',
+            block_reason = NULL
+        WHERE trip_id = $1
+          AND seat_id = ANY($2)
+          AND segment_seq >= $3 AND segment_seq < $4
+          AND status = 'BLOCKED'
+        "#,
+    )
+    .bind(trip_id)
+    .bind(&req.seat_ids)
+    .bind(req.from_stop_seq)
+    .bind(req.to_stop_seq)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(SeatBlockResponse {
+        trip_id,
+        seats_affected: req.seat_ids.len(),
+        segments_updated: res.rows_affected() as usize,
+    })
 }
 
 #[cfg(test)]
@@ -1293,5 +2293,13 @@ mod tests {
         assert!(validate_route_stops(&[sample_stop(1)]).is_err());
         assert!(validate_route_stops(&[sample_stop(1), sample_stop(3)]).is_err());
         assert!(validate_route_stops(&[sample_stop(1), sample_stop(1)]).is_err());
+    }
+
+    #[test]
+    fn schedule_days_validation_dedups_and_rejects_invalid_weekdays() {
+        assert_eq!(validate_schedule_days(&[5, 1, 3, 1]).unwrap(), vec![1, 3, 5]);
+        assert!(validate_schedule_days(&[]).is_err());
+        assert!(validate_schedule_days(&[0]).is_err());
+        assert!(validate_schedule_days(&[8]).is_err());
     }
 }

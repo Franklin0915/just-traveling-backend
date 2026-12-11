@@ -5,7 +5,7 @@ use rand::Rng;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -88,6 +88,24 @@ pub struct ConfirmBookingResponse {
     pub booking_id: Uuid,
     pub pnr: String,
     pub status: String,
+    pub tickets: Vec<IssuedTicketDto>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PosBookingRequest {
+    pub trip_id: Uuid,
+    pub from_stop_seq: i32,
+    pub to_stop_seq: i32,
+    pub seats: Vec<SeatPassengerInput>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PosBookingResponse {
+    pub booking_id: Uuid,
+    pub pnr: String,
+    pub status: String,
+    pub total_amount_minor: i64,
+    pub currency: String,
     pub tickets: Vec<IssuedTicketDto>,
 }
 
@@ -179,7 +197,7 @@ pub async fn search_trips(
                         AND sa.segment_seq >= ts_from.stop_sequence
                         AND sa.segment_seq < ts_to.stop_sequence
                         AND (
-                            sa.status = 'BOOKED'
+                            sa.status IN ('BOOKED', 'BLOCKED')
                             OR (sa.status = 'LOCKED' AND sa.expires_at > NOW())
                         )
                   )
@@ -268,6 +286,7 @@ pub async fn get_trip_seat_map(
             s.is_bookable,
             CASE
                 WHEN BOOL_OR(sa.status = 'BOOKED') THEN 'BOOKED'
+                WHEN BOOL_OR(sa.status = 'BLOCKED') THEN 'BLOCKED'
                 WHEN BOOL_OR(sa.status = 'LOCKED' AND sa.expires_at > NOW()) THEN 'LOCKED'
                 ELSE 'AVAILABLE'
             END AS availability
@@ -316,13 +335,11 @@ pub async fn get_trip_seat_map(
     Ok(items)
 }
 
-/// Pessimistically locks requested seats across all journey segments (`FOR UPDATE`),
-/// preventing concurrent double-booking during payment checkout.
-pub async fn lock_seats(
-    pool: &PgPool,
+async fn lock_seats_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     passenger_user_id: Option<Uuid>,
-    req: LockSeatsRequest,
+    req: &LockSeatsRequest,
 ) -> AppResult<LockSeatsResponse> {
     if req.from_stop_seq >= req.to_stop_seq {
         return Err(AppError::Validation("Invalid stop sequence range".to_string()));
@@ -331,13 +348,11 @@ pub async fn lock_seats(
         return Err(AppError::Validation("At least one seat must be selected".to_string()));
     }
 
-    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
-
     let (currency, seat_hold_secs, max_seats): (String, i32, i32) = sqlx::query_as(
         "SELECT currency, seat_hold_secs, max_seats_per_order FROM tenant_configs WHERE tenant_id = $1",
     )
     .bind(tenant_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
 
     if req.seats.len() > max_seats as usize {
@@ -358,7 +373,7 @@ pub async fn lock_seats(
     .bind(req.trip_id)
     .bind(req.from_stop_seq)
     .bind(req.to_stop_seq)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Active trip or route segment not found".to_string()))?;
 
@@ -385,7 +400,7 @@ pub async fn lock_seats(
         .bind(seat_req.seat_id)
         .bind(req.from_stop_seq)
         .bind(req.to_stop_seq)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
 
         if locked_rows.len() != expected_segments {
@@ -399,7 +414,7 @@ pub async fn lock_seats(
 
         if !all_available {
             return Err(AppError::Conflict(
-                "One or more selected seats are already held or booked for this segment"
+                "One or more selected seats are already held, blocked, or booked for this segment"
                     .to_string(),
             ));
         }
@@ -422,12 +437,12 @@ pub async fn lock_seats(
         .bind(seat_req.seat_id)
         .bind(req.from_stop_seq)
         .bind(req.to_stop_seq)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         let mult: Decimal = sqlx::query_scalar("SELECT price_multiplier FROM seats WHERE id = $1")
             .bind(seat_req.seat_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
 
         let seat_fare = ((base_fare_minor as f64) * mult.to_f64().unwrap_or(1.0)).round() as i64;
@@ -435,7 +450,7 @@ pub async fn lock_seats(
     }
 
     let pnr = generate_pnr();
-    let channel = req.channel.unwrap_or_else(|| "APP".to_string());
+    let channel = req.channel.clone().unwrap_or_else(|| "APP".to_string());
 
     let booking_id: Uuid = sqlx::query_scalar(
         r#"
@@ -458,7 +473,7 @@ pub async fn lock_seats(
     .bind(total_amount_minor)
     .bind(&currency)
     .bind(&channel)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
 
     // Store passenger metadata on pending tickets (QR signed once confirmed)
@@ -477,11 +492,9 @@ pub async fn lock_seats(
         .bind(seat_req.seat_id)
         .bind(seat_req.passenger_name.trim())
         .bind(&seat_req.passenger_phone)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-
-    tx.commit().await?;
 
     Ok(LockSeatsResponse {
         booking_id,
@@ -493,15 +506,25 @@ pub async fn lock_seats(
     })
 }
 
-/// Finalizes a booking after payment succeeds (or terminal POS cash collection),
-/// transitioning `LOCKED` segments to `BOOKED` and signing Ed25519 QR tickets.
-pub async fn confirm_booking(
+/// Pessimistically locks requested seats across all journey segments (`FOR UPDATE`),
+/// preventing concurrent double-booking during payment checkout.
+pub async fn lock_seats(
     pool: &PgPool,
+    tenant_id: Uuid,
+    passenger_user_id: Option<Uuid>,
+    req: LockSeatsRequest,
+) -> AppResult<LockSeatsResponse> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let locked = lock_seats_in_tx(&mut tx, tenant_id, passenger_user_id, &req).await?;
+    tx.commit().await?;
+    Ok(locked)
+}
+
+async fn confirm_booking_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     booking_id: Uuid,
 ) -> AppResult<ConfirmBookingResponse> {
-    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
-
     let (pnr, trip_id, from_seq, to_seq, hold_id, status): (
         String,
         Uuid,
@@ -518,7 +541,7 @@ pub async fn confirm_booking(
         "#,
     )
     .bind(booking_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Booking not found".to_string()))?;
 
@@ -530,9 +553,8 @@ pub async fn confirm_booking(
             "#,
         )
         .bind(booking_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
-        tx.commit().await?;
         return Ok(ConfirmBookingResponse {
             booking_id,
             pnr,
@@ -554,7 +576,7 @@ pub async fn confirm_booking(
         "#,
     )
     .bind(hold_uuid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     if updated_avail.rows_affected() == 0 {
@@ -566,7 +588,7 @@ pub async fn confirm_booking(
     let priv_key_bytes: Vec<u8> =
         sqlx::query_scalar("SELECT private_key_enc FROM tenants WHERE id = $1")
             .bind(tenant_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
 
     let key_array: [u8; 32] = priv_key_bytes
@@ -576,7 +598,7 @@ pub async fn confirm_booking(
     let departure_at: DateTime<Utc> =
         sqlx::query_scalar("SELECT departure_at FROM trips WHERE id = $1")
             .bind(trip_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
     let qr_exp_unix = (departure_at + Duration::hours(48)).timestamp();
 
@@ -589,7 +611,7 @@ pub async fn confirm_booking(
         "#,
     )
     .bind(booking_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
 
     let mut issued = Vec::with_capacity(ticket_rows.len());
@@ -616,7 +638,7 @@ pub async fn confirm_booking(
         .bind(ticket_id)
         .bind(&encoded)
         .bind(&sig)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         issued.push(IssuedTicketDto {
@@ -631,16 +653,55 @@ pub async fn confirm_booking(
 
     sqlx::query("UPDATE bookings SET status = 'CONFIRMED', updated_at = NOW() WHERE id = $1")
         .bind(booking_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-
-    tx.commit().await?;
 
     Ok(ConfirmBookingResponse {
         booking_id,
         pnr,
         status: "CONFIRMED".to_string(),
         tickets: issued,
+    })
+}
+
+/// Finalizes a booking after payment succeeds (or terminal POS cash collection),
+/// transitioning `LOCKED` segments to `BOOKED` and signing Ed25519 QR tickets.
+pub async fn confirm_booking(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    booking_id: Uuid,
+) -> AppResult<ConfirmBookingResponse> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let confirmed = confirm_booking_in_tx(&mut tx, tenant_id, booking_id).await?;
+    tx.commit().await?;
+    Ok(confirmed)
+}
+
+/// Atomically creates and confirms a walk-in Terminal POS booking with signed QR tickets.
+pub async fn create_pos_booking(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    req: PosBookingRequest,
+) -> AppResult<PosBookingResponse> {
+    let mut tx = begin_tenant_tx(pool, tenant_id).await?;
+    let lock_req = LockSeatsRequest {
+        trip_id: req.trip_id,
+        from_stop_seq: req.from_stop_seq,
+        to_stop_seq: req.to_stop_seq,
+        seats: req.seats,
+        channel: Some("TERMINAL_POS".to_string()),
+    };
+    let locked = lock_seats_in_tx(&mut tx, tenant_id, None, &lock_req).await?;
+    let confirmed = confirm_booking_in_tx(&mut tx, tenant_id, locked.booking_id).await?;
+    tx.commit().await?;
+
+    Ok(PosBookingResponse {
+        booking_id: confirmed.booking_id,
+        pnr: confirmed.pnr,
+        status: confirmed.status,
+        total_amount_minor: locked.total_amount_minor,
+        currency: locked.currency,
+        tickets: confirmed.tickets,
     })
 }
 
