@@ -1,5 +1,6 @@
 pub mod admin_service;
 pub mod auth_service;
+pub mod payment_account_service;
 pub mod promo_service;
 pub mod ticketing_service;
 
@@ -25,6 +26,10 @@ pub use auth_service::{
 pub use promo_service::{
     create_promo_code, delete_promo_code, list_promo_codes, update_promo_code, PromoCodeDto,
     UpsertPromoCodeRequest,
+};
+pub use payment_account_service::{
+    get_tenant_payment_account, update_tenant_payment_account, TenantPaymentAccountDto,
+    UpdateTenantPaymentAccountRequest,
 };
 pub use ticketing_service::{
     cancel_ops_booking, create_ticket_template, create_ticket_type, delete_ticket_template,

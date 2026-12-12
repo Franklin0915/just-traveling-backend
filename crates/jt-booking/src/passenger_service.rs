@@ -912,6 +912,30 @@ pub async fn checkout_booking(
     let tenant_id = resolve_passenger_booking_tenant(pool, booking_id, user_id).await?;
     let mut tx = begin_tenant_tx(pool, tenant_id).await?;
 
+    if payment_method != "FREE" {
+        let payment_connected: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM tenant_payment_accounts
+                WHERE tenant_id = $1
+                  AND provider = 'PAYSTACK'
+                  AND status = 'CONNECTED'
+                  AND paystack_subaccount_code IS NOT NULL
+            )
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if !payment_connected {
+            return Err(AppError::Conflict(
+                "Payments are not configured for this transport company yet".to_string(),
+            ));
+        }
+    }
+
     let idem_key = req
         .idempotency_key
         .as_deref()

@@ -10,15 +10,15 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use jt_booking::{
-    cancel_passenger_booking, checkout_booking, confirm_booking, create_or_get_share_link,
+    cancel_passenger_booking, checkout_booking, create_or_get_share_link,
     create_pos_booking, get_offline_manifest, get_passenger_booking_detail,
     get_public_trip_detail, get_public_trip_reviews, get_shared_trip_view,
     get_trip_seat_layout_grid, get_trip_seat_map, list_active_tenant_ids,
     list_passenger_bookings, list_passenger_reviews, list_public_destinations, lock_seats,
-    quote_booking, reschedule_passenger_booking, resolve_passenger_booking_tenant,
+    quote_booking, reschedule_passenger_booking,
     resolve_passenger_ticket_tenant, resolve_public_trip_tenant, revoke_share_link,
     search_trips_across_operators, submit_trip_review, sync_offline_scans, validate_ticket,
-    AppliedPromoDto, CheckoutBookingRequest, CheckoutBookingResponse, ConfirmBookingResponse,
+    AppliedPromoDto, CheckoutBookingRequest, CheckoutBookingResponse,
     DestinationCityDto, IssuedTicketDto, LockSeatsRequest, LockSeatsResponse,
     OfflineManifestResponse, OfflineSyncResultItem, PassengerBookingDetailDto,
     PassengerBookingSummaryDto, PassengerCancelRequest, PassengerCancelResponse,
@@ -53,7 +53,8 @@ use jt_ops::{
     delete_stop, delete_ticket_template, delete_ticket_type, forgot_password,
     generate_seat_layout_preset, generate_trips_from_schedule, get_bus, get_my_profile,
     get_ops_booking_detail, get_platform_overview, get_route, get_seat_layout, get_stop,
-    get_tenant_config, get_ticket_template, list_buses, list_eligible_buses_for_route,
+    get_tenant_config, get_tenant_payment_account, get_ticket_template, list_buses,
+    list_eligible_buses_for_route,
     list_ops_bookings, list_ops_tickets, list_promo_codes, list_route_buses, list_routes,
     list_schedules, list_seat_layouts, list_staff_members, list_stops, list_ticket_templates,
     list_ticket_types, list_trips, login_account, logout_session, onboard_tenant,
@@ -61,7 +62,8 @@ use jt_ops::{
     render_ops_ticket, request_email_verification, request_phone_verification, reset_password,
     set_route_buses, unblock_trip_seats, update_bus, update_my_profile, update_ops_ticket,
     update_promo_code, update_route, update_schedule, update_seat_layout, update_staff_member,
-    update_stop, update_tenant_config, update_ticket_template, update_ticket_type,
+    update_stop, update_tenant_config, update_tenant_payment_account, update_ticket_template,
+    update_ticket_type,
     update_trip_status, AdminTenantDetailDto, AdminTenantDto, AdminTenantListQuery,
     AdminTenantMemberDto, AdminUpdateUserRequest, AdminUserDto, AdminUserListQuery,
     AssignTripBusRequest, AssignTripBusResponse, AssignTripCrewRequest, BusDto,
@@ -78,10 +80,12 @@ use jt_ops::{
     RouteBusAssignmentInput, RouteCreated, RouteDto, RouteStopDto, ScheduleDto, SeatBlockRequest,
     SeatBlockResponse, SeatDefinitionInput, SeatDto, SeatLayoutCreated, SeatLayoutDetailDto,
     SeatLayoutSummaryDto, SetRouteBusesRequest, StaffMemberDto, StatusFlagResponse, StopDto,
-    TenantConfigDto, TicketDisplayOptions, TicketTemplateDto, TicketTypeDto, TripCreated, TripDto,
+    TenantConfigDto, TenantPaymentAccountDto, TicketDisplayOptions, TicketTemplateDto,
+    TicketTypeDto, TripCreated, TripDto,
     UpdateBusRequest, UpdateOpsTicketRequest, UpdateProfileRequest, UpdateRouteRequest,
     UpdateScheduleRequest, UpdateSeatLayoutRequest, UpdateStaffRequest, UpdateStopRequest,
-    UpdateTenantConfigRequest, UpdateTenantStatusRequest, UpdateTenantVerificationRequest,
+    UpdateTenantConfigRequest, UpdateTenantPaymentAccountRequest, UpdateTenantStatusRequest,
+    UpdateTenantVerificationRequest,
     UpdateTripStatusRequest, UpsertPromoCodeRequest, UpsertTicketTemplateRequest,
     UpsertTicketTypeRequest, UserProfileResponse, VerificationDispatchResponse,
 };
@@ -605,6 +609,36 @@ async fn handle_update_config(
 ) -> AppResult<Json<TenantConfigDto>> {
     require_ops_staff(ctx.role)?;
     Ok(Json(update_tenant_config(&state.db, ctx.tenant_id, req).await?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/ops/payment-account",
+    responses((status = 200, body = TenantPaymentAccountDto))
+)]
+async fn handle_get_payment_account(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+) -> AppResult<Json<TenantPaymentAccountDto>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(get_tenant_payment_account(&state.db, ctx.tenant_id).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/ops/payment-account",
+    request_body = UpdateTenantPaymentAccountRequest,
+    responses((status = 200, body = TenantPaymentAccountDto))
+)]
+async fn handle_update_payment_account(
+    State(state): State<AppState>,
+    AuthUser(ctx): AuthUser,
+    Json(req): Json<UpdateTenantPaymentAccountRequest>,
+) -> AppResult<Json<TenantPaymentAccountDto>> {
+    require_ops_staff(ctx.role)?;
+    Ok(Json(
+        update_tenant_payment_account(&state.db, ctx.tenant_id, req).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -2307,22 +2341,6 @@ async fn handle_checkout_booking(
 }
 
 #[utoipa::path(
-    post,
-    path = "/api/v1/passenger/bookings/{booking_id}/confirm",
-    responses((status = 200, body = ConfirmBookingResponse))
-)]
-async fn handle_confirm_booking(
-    State(state): State<AppState>,
-    AccountUser(ctx): AccountUser,
-    Path(booking_id): Path<Uuid>,
-) -> AppResult<Json<ConfirmBookingResponse>> {
-    let tenant_id = resolve_passenger_booking_tenant(&state.db, booking_id, ctx.user_id).await?;
-    Ok(Json(
-        confirm_booking(&state.db, tenant_id, booking_id).await?,
-    ))
-}
-
-#[utoipa::path(
     get,
     path = "/api/v1/passenger/bookings",
     responses((status = 200, body = [PassengerBookingSummaryDto]))
@@ -2641,6 +2659,8 @@ async fn stream_filtered_updates(
         handle_admin_delete_user,
         handle_get_config,
         handle_update_config,
+        handle_get_payment_account,
+        handle_update_payment_account,
         handle_create_seat_layout,
         handle_generate_seat_layout_preset,
         handle_list_seat_layouts,
@@ -2736,7 +2756,6 @@ async fn stream_filtered_updates(
         handle_public_share_trip,
         handle_lock_seats,
         handle_checkout_booking,
-        handle_confirm_booking,
         handle_list_passenger_bookings,
         handle_get_passenger_booking,
         handle_render_passenger_ticket,
@@ -2881,7 +2900,6 @@ async fn stream_filtered_updates(
         LockSeatsResponse,
         CheckoutBookingRequest,
         CheckoutBookingResponse,
-        ConfirmBookingResponse,
         PassengerBookingSummaryDto,
         PassengerTicketDetailDto,
         PassengerBookingDetailDto,
@@ -2896,6 +2914,8 @@ async fn stream_filtered_updates(
         SubmitTripReviewRequest,
         TripReviewDto,
         UpsertPromoCodeRequest,
+        TenantPaymentAccountDto,
+        UpdateTenantPaymentAccountRequest,
         PromoCodeDto,
         Role
     ))
@@ -2944,6 +2964,10 @@ pub fn build_router(state: AppState) -> Router {
         );
     let ops_routes = Router::new()
         .route("/config", get(handle_get_config).put(handle_update_config))
+        .route(
+            "/payment-account",
+            get(handle_get_payment_account).put(handle_update_payment_account),
+        )
         .route(
             "/seat-layouts",
             post(handle_create_seat_layout).get(handle_list_seat_layouts),
@@ -3128,10 +3152,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/bookings/{booking_id}/checkout",
             post(handle_checkout_booking),
-        )
-        .route(
-            "/bookings/{booking_id}/confirm",
-            post(handle_confirm_booking),
         )
         .route(
             "/bookings/{booking_id}/share",
