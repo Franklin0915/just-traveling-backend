@@ -8,6 +8,7 @@ jt-core = { path = "../jt-core" }
 jt-db = { path = "../jt-db" }
 jt-ops = { path = "../jt-ops" }
 jt-booking = { path = "../jt-booking" }
+jt-crew = { path = "../jt-crew" }
 jt-telemetry = { path = "../jt-telemetry" }
 axum = { workspace = true }
 tokio = { workspace = true }

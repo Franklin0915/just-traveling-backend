@@ -1,0 +1,16 @@
+[package]
+name = "jt-crew"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jt-core = { path = "../jt-core" }
+jt-db = { path = "../jt-db" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }

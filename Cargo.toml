@@ -5,6 +5,7 @@ members = [
     "crates/jt-db",
     "crates/jt-ops",
     "crates/jt-booking",
+    "crates/jt-crew",
     "crates/jt-telemetry",
     "crates/jt-api",
 ]

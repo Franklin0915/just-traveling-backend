@@ -1,3 +1,4 @@
+use jt_crew::TripIncidentDto;
 use jt_ops::AuthRuntimeConfig;
 use jt_telemetry::LiveTripSnapshot;
 use redis::aio::ConnectionManager;
@@ -10,6 +11,7 @@ pub struct AppState {
     pub redis: ConnectionManager,
     pub http: reqwest::Client,
     pub live_tx: broadcast::Sender<LiveTripSnapshot>,
+    pub incident_tx: broadcast::Sender<TripIncidentDto>,
     pub jwt_secret: String,
     pub jwt_issuer: String,
     pub jwt_ttl_hours: i64,

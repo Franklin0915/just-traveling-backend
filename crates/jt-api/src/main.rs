@@ -38,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
     let db = connect_postgres(&cfg.database_url, 20).await?;
     let redis = connect_redis(&cfg.redis_url).await?;
     let (live_tx, _) = broadcast::channel(512);
+    let (incident_tx, _) = broadcast::channel(256);
 
     if let (Some(email), Some(password)) = (&cfg.super_admin_email, &cfg.super_admin_password) {
         let admin_id = ensure_super_admin(&db, email, password, &cfg.super_admin_name).await?;
@@ -51,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
             .timeout(Duration::from_secs(5))
             .build()?,
         live_tx,
+        incident_tx,
         jwt_secret: cfg.jwt_secret.clone(),
         jwt_issuer: cfg.jwt_issuer.clone(),
         jwt_ttl_hours: cfg.jwt_ttl_hours,

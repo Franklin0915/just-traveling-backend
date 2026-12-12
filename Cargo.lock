@@ -1047,6 +1047,7 @@ dependencies = [
  "dotenvy",
  "jt-booking",
  "jt-core",
+ "jt-crew",
  "jt-db",
  "jt-ops",
  "jt-telemetry",
@@ -1074,6 +1075,7 @@ dependencies = [
  "rand 0.8.8",
  "rust_decimal",
  "serde",
+ "serde_json",
  "sqlx",
  "utoipa",
  "uuid",
@@ -1095,6 +1097,22 @@ dependencies = [
  "sha2",
  "sqlx",
  "thiserror",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "jt-crew"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jt-core",
+ "jt-db",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
  "utoipa",
  "uuid",
 ]

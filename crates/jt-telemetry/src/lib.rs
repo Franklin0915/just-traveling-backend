@@ -9,7 +9,7 @@ use tokio::sync::broadcast;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct TelemetryPingRequest {
     pub bus_id: Uuid,
     pub lat: f64,
@@ -18,6 +18,14 @@ pub struct TelemetryPingRequest {
     pub heading_deg: Option<f32>,
     pub accuracy_m: Option<f32>,
     pub recorded_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TelemetryBatchResponse {
+    pub trip_id: Uuid,
+    pub accepted_count: usize,
+    pub discarded_count: usize,
+    pub latest_snapshot: Option<LiveTripSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -40,6 +48,10 @@ pub struct LiveTripSnapshot {
     pub heading_deg: Option<f32>,
     pub traffic_source: String, // "HYBRID_GOOGLE_ROUTES" or "GPS_EMA_FALLBACK"
     pub speeding_alert: bool,
+    #[serde(default)]
+    pub off_route_alert: bool,
+    #[serde(default)]
+    pub nearby_stop_sequence: Option<i32>,
     pub updated_at: DateTime<Utc>,
     pub next_stops_eta: Vec<StopEtaDto>,
 }
@@ -124,7 +136,11 @@ pub async fn ingest_telemetry_ping(
         google_routes_api_key,
         live_tx,
     } = deps;
-    if !(-90.0..=90.0).contains(&ping.lat) || !(-180.0..=180.0).contains(&ping.lon) {
+    if !ping.lat.is_finite()
+        || !ping.lon.is_finite()
+        || !(-90.0..=90.0).contains(&ping.lat)
+        || !(-180.0..=180.0).contains(&ping.lon)
+    {
         return Err(AppError::Validation("Invalid GPS coordinates".to_string()));
     }
     if ping.accuracy_m.is_some_and(|acc| acc > 100.0) {
@@ -153,6 +169,50 @@ pub async fn ingest_telemetry_ping(
     .await?;
 
     let speeding_alert = ping.speed_kmh > max_speed_kmh as f32;
+
+    let off_route_alert: bool = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(
+            (
+                SELECT ST_Distance(
+                    r.route_geometry,
+                    ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography
+                ) > 500.0
+                FROM trips t
+                JOIN routes r ON r.id = t.route_id
+                WHERE t.id = $1 AND r.route_geometry IS NOT NULL
+            ),
+            FALSE
+        )
+        "#,
+    )
+    .bind(trip_id)
+    .bind(ping.lon)
+    .bind(ping.lat)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let nearby_stop_sequence: Option<i32> = sqlx::query_scalar(
+        r#"
+        SELECT ts.stop_sequence
+        FROM trip_stops ts
+        JOIN stops s ON s.id = ts.stop_id
+        WHERE ts.trip_id = $1
+          AND ts.actual_arrival IS NULL
+          AND ST_DWithin(
+              s.location,
+              ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
+              s.geofence_radius_m
+          )
+        ORDER BY ts.stop_sequence ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(trip_id)
+    .bind(ping.lon)
+    .bind(ping.lat)
+    .fetch_optional(&mut *tx)
+    .await?;
 
     // Persist GPS telemetry row
     sqlx::query(
@@ -302,6 +362,8 @@ pub async fn ingest_telemetry_ping(
         heading_deg: ping.heading_deg,
         traffic_source,
         speeding_alert,
+        off_route_alert,
+        nearby_stop_sequence,
         updated_at: recorded_at,
         next_stops_eta,
     };
@@ -314,6 +376,91 @@ pub async fn ingest_telemetry_ping(
     let _ = live_tx.send(snapshot.clone());
 
     Ok(snapshot)
+}
+
+/// Ingests a buffered batch of offline GPS breadcrumbs (chronologically sorted) so dead-zone
+/// gaps are preserved in `telemetry_logs` while live ETA/Redis state updates from the newest ping.
+pub async fn ingest_telemetry_batch(
+    deps: TelemetryDeps<'_>,
+    tenant_id: Uuid,
+    trip_id: Uuid,
+    mut pings: Vec<TelemetryPingRequest>,
+) -> AppResult<TelemetryBatchResponse> {
+    if pings.is_empty() {
+        return Ok(TelemetryBatchResponse {
+            trip_id,
+            accepted_count: 0,
+            discarded_count: 0,
+            latest_snapshot: None,
+        });
+    }
+
+    pings.sort_by_key(|p| p.recorded_at.unwrap_or_else(Utc::now));
+
+    let mut valid_pings = Vec::with_capacity(pings.len());
+    let mut discarded_count = 0usize;
+    for p in pings {
+        let valid_coords = p.lat.is_finite()
+            && p.lon.is_finite()
+            && (-90.0..=90.0).contains(&p.lat)
+            && (-180.0..=180.0).contains(&p.lon);
+        let valid_acc = !p.accuracy_m.is_some_and(|acc| acc > 100.0);
+        if valid_coords && valid_acc {
+            valid_pings.push(p);
+        } else {
+            discarded_count += 1;
+        }
+    }
+
+    if valid_pings.is_empty() {
+        return Ok(TelemetryBatchResponse {
+            trip_id,
+            accepted_count: 0,
+            discarded_count,
+            latest_snapshot: None,
+        });
+    }
+
+    let latest = valid_pings.pop().expect("non-empty checked above");
+    let accepted_historical = valid_pings.len();
+
+    if !valid_pings.is_empty() {
+        let mut tx = begin_tenant_tx(deps.pool, tenant_id).await?;
+        for ping in valid_pings {
+            let recorded_at = ping.recorded_at.unwrap_or_else(Utc::now);
+            sqlx::query(
+                r#"
+                INSERT INTO telemetry_logs (
+                    tenant_id, trip_id, bus_id, location, speed_kmh, heading_deg, accuracy_m, recorded_at
+                )
+                VALUES (
+                    $1, $2, $3, ST_SetSRID(ST_MakePoint($4, $5), 4326)::geography, $6, $7, $8, $9
+                )
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(trip_id)
+            .bind(ping.bus_id)
+            .bind(ping.lon)
+            .bind(ping.lat)
+            .bind(ping.speed_kmh)
+            .bind(ping.heading_deg)
+            .bind(ping.accuracy_m)
+            .bind(recorded_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+    }
+
+    let latest_snapshot = ingest_telemetry_ping(deps, tenant_id, trip_id, latest).await?;
+
+    Ok(TelemetryBatchResponse {
+        trip_id,
+        accepted_count: accepted_historical + 1,
+        discarded_count,
+        latest_snapshot: Some(latest_snapshot),
+    })
 }
 
 pub async fn get_live_trip_snapshot(
